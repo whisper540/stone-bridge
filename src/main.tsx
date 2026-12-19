@@ -1,0 +1,1478 @@
+import { demo, simulate } from "./demo";
+import React, { useState, useEffect } from "react";
+import { createRoot } from "react-dom/client";
+import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { isEnabled, enable, disable } from "@tauri-apps/plugin-autostart";
+import {
+  Plus,
+  Network,
+  Monitor,
+  Server,
+  ArrowLeft,
+  Copy,
+  ShieldCheck,
+  Box,
+  SquareTerminal,
+} from "lucide-react";
+import "./style.css";
+const blank = {
+  id: "new",
+  alias: "",
+  custom_alias: "",
+  label: "C",
+  host: "",
+  port: 22,
+  user: "office",
+  admin: "root",
+  remote: 2222,
+  pin: "",
+  enabled: false,
+  revoked: false,
+};
+type Site = typeof blank;
+type Row = { site: Site; message: string; verified: boolean; command: string };
+type Data = { user: string; standard: boolean; ready: boolean; sites: Row[] };
+const call = <T = unknown,>(op: string, input: object = {}) =>
+  demo
+    ? (simulate(op, input) as Promise<T>)
+    : invoke<T>("office", { op, input });
+function App() {
+  const [data, set] = useState<Data>(),
+    [err, error] = useState(""),
+    [page, go] = useState(""),
+    [auto, setAuto] = useState(false),
+    [pending, busy] = useState(""),
+    [removal, setRemoval] = useState<Site>(),
+    [typedName, setTypedName] = useState(""),
+    [renameSite, setRenameSite] = useState<Site>(),
+    [aliasRefresh, setAliasRefresh] = useState<Site>(),
+    [upgrade, upgradeSite] = useState<Site>();
+  const refresh = () =>
+    call<Data>("list")
+      .then(set)
+      .catch((e) => error(String(e)));
+  useEffect(() => {
+    refresh();
+    isEnabled()
+      .then(setAuto)
+      .catch((e) => error(String(e)));
+    const t = setInterval(refresh, 3000);
+    return () => clearInterval(t);
+  }, []);
+  async function act(op: string, site?: Site) {
+    if (
+      op === "revoke" &&
+      (!site || site.id !== removal?.id || typedName !== site.label)
+    )
+      return;
+    busy(site?.id || "all");
+    error("");
+    try {
+      await call(op, { site });
+    } catch (e) {
+      error(String(e));
+    } finally {
+      busy("");
+      refresh();
+    }
+  }
+  const row = data?.sites.find((r) => r.site.id === page);
+  return (
+    <>
+      <aside>
+        <h2>
+          <Network />
+          stone-bridge
+        </h2>
+        <small>工作空间</small>
+        <button className={!page ? "chosen" : ""} onClick={() => go("")}>
+          <Monitor />
+          连接总览
+        </button>
+        {data?.sites.map((r) => (
+          <button
+            disabled={r.site.revoked}
+            key={r.site.id}
+            className={r.site.id === page ? "chosen" : ""}
+            onClick={() => go(r.site.id)}
+          >
+            <Server />
+            管理 {r.site.label}
+          </button>
+        ))}
+        <footer>
+          {(demo || data?.sites.length === 0) && (
+            <button
+              className="chosen"
+              onClick={() => {
+                location.hash = demo ? "" : "demo";
+                location.reload();
+              }}
+            >
+              {demo ? "退出体验" : "离线体验 C / D"}
+            </button>
+          )}
+          <small>本机 B · {data?.user}</small>
+          <label>
+            <input
+              type="checkbox"
+              disabled={demo}
+              checked={auto}
+              onChange={() =>
+                (auto ? disable() : enable())
+                  .then(() => setAuto(!auto))
+                  .catch((e) => error(String(e)))
+              }
+            />
+            登录后自动启动
+          </label>
+        </footer>
+      </aside>
+      <main>
+        {demo && (
+          <div className="warning">
+            离线体验 · C 和 D
+            均为模拟数据，不会连接服务器、安装软件或打开网页。退出后重置。
+          </div>
+        )}
+        {err && (
+          <div className="warning" onClick={() => error("")}>
+            {err} ×
+          </div>
+        )}
+        {row ? (
+          <Manage key={row.site.id} site={row.site} back={() => go("")} />
+        ) : (
+          <>
+            <header>
+              <div>
+                <small>本机 B / 反向 SSH</small>
+                <h1>连接总览</h1>
+              </div>
+              <button
+                className="primary"
+                disabled={demo || !data?.ready || !data.standard}
+                onClick={() => go("new")}
+              >
+                <Plus />
+                添加服务器
+              </button>
+            </header>
+            <section>
+              <h2>
+                <ShieldCheck />
+                本机环境
+              </h2>
+              <p>
+                {data?.ready
+                  ? "独立 OpenSSH 组件齐全"
+                  : "正在检查组件或组件缺失"}
+                　·　{data?.user} {data?.standard ? "（非提权运行）" : ""}
+              </p>
+              {data && !data.standard && (
+                <div className="warning">
+                  请使用当前账户直接双击打开应用。Windows 请勿选择“以管理员身份运行”，
+                  macOS 请勿通过 sudo 或 root 启动。账户名支持小写英文、数字、短横线和下划线。
+                </div>
+              )}
+              <p>
+                已授权的 AI
+                可用此账户读写文件、运行命令和脚本。退出应用会断开连接。
+              </p>
+            </section>
+            <header>
+              <h2>云服务器 · {data?.sites.length || 0}</h2>
+              <button
+                disabled={!!pending || !data?.sites.some((r) => r.site.enabled)}
+                onClick={() => act("all")}
+              >
+                全部断开
+              </button>
+            </header>
+            {!data?.sites.length && (
+              <section className="empty">
+                <Network size={40} />
+                <h2>从添加第一台服务器开始</h2>
+                <p>
+                  分别添加 C 和 D，核对主机指纹后部署。两台服务器可以独立连接。
+                </p>
+              </section>
+            )}
+            {data?.sites.map(({ site: s, verified, message, command }) => (
+              <section key={s.id}>
+                <header>
+                  <h2>
+                    <Server />
+                    {s.label}
+                  </h2>
+                  <b>
+                    {s.revoked
+                      ? "云端待清理"
+                      : verified
+                        ? "已连接"
+                        : message.startsWith("等待更新管理脚本")
+                          ? "等待更新"
+                          : s.enabled
+                            ? "正在连接或重连"
+                            : "未连接"}
+                  </b>
+                </header>
+                <p>
+                  {s.user}@{s.host}:{s.port}　·　回连端口 {s.remote}
+                </p>
+                <p>{message}</p>
+                {verified && (
+                  <>
+                    <small>
+                      在 {s.label} 上以 {s.user} 运行
+                    </small>
+                    {!demo && !s.alias && (
+                      <button onClick={() => upgradeSite(s)}>
+                        升级为 stone-bridge 回连命令
+                      </button>
+                    )}
+                    <div className="code">
+                      <code>{command}</code>
+                      <button
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(command);
+                            error("命令已复制");
+                          } catch {
+                            error("请手动复制命令");
+                          }
+                        }}
+                      >
+                        <Copy />
+                        复制
+                      </button>
+                    </div>
+                  </>
+                )}
+                <div className="actions">
+                  {!s.revoked && (
+                    <>
+                      <button className="primary" onClick={() => go(s.id)}>
+                        管理 {s.label}
+                      </button>
+                      {!demo && (
+                        <button
+                          disabled={!!pending}
+                          onClick={() => setRenameSite(s)}
+                        >
+                          修改回连名称
+                        </button>
+                      )}
+                      <button
+                        disabled={!!pending}
+                        onClick={() => act(s.enabled ? "stop" : "start", s)}
+                      >
+                        {s.enabled ? "断开" : "建立反向隧道"}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    className="danger"
+                    disabled={!!pending}
+                    onClick={() => {
+                      setTypedName("");
+                      setRemoval(s);
+                    }}
+                  >
+                    {s.revoked ? "重试清理" : "解除授权"}
+                  </button>
+                </div>
+              </section>
+            ))}
+            {removal && (
+              <div className="overlay">
+                <section
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="确认解除授权"
+                >
+                  <h2>{removal.revoked ? "重试清理" : "解除授权"}</h2>
+                  <p>
+                    {removal.user}@{removal.host} ·
+                    将删除此配对的密钥和连接记录。恢复访问需要重新部署。临时停用请用「断开」。
+                  </p>
+                  <label>
+                    输入服务器名称 {removal.label} 以确认
+                    <input
+                      value={typedName}
+                      autoComplete="off"
+                      onChange={(e) => setTypedName(e.target.value)}
+                    />
+                  </label>
+                  <div className="actions">
+                    <button onClick={() => setRemoval(undefined)}>取消</button>
+                    <button
+                      className="danger"
+                      disabled={
+                        !!pending || !typedName || typedName !== removal.label
+                      }
+                      onClick={() => {
+                        void act("revoke", removal);
+                        setRemoval(undefined);
+                        setTypedName("");
+                      }}
+                    >
+                      确认清理配对
+                    </button>
+                  </div>
+                </section>
+              </div>
+            )}
+            {renameSite && (
+              <RenameAlias
+                site={renameSite}
+                close={() => {
+                  setRenameSite(undefined);
+                  void refresh();
+                }}
+                upgrade={() => {
+                  setAliasRefresh(renameSite);
+                  setRenameSite(undefined);
+                }}
+              />
+            )}
+            {aliasRefresh && (
+              <Pair
+                existing={aliasRefresh}
+                name={aliasRefresh.label}
+                refreshManager
+                close={() => {
+                  setRenameSite(aliasRefresh);
+                  setAliasRefresh(undefined);
+                }}
+              />
+            )}
+            {upgrade && (
+              <Pair
+                name={upgrade.label}
+                existing={upgrade}
+                close={() => {
+                  upgradeSite(undefined);
+                  refresh();
+                }}
+              />
+            )}
+            {page === "new" && (
+              <Pair
+                name={data?.sites.some((r) => r.site.label === "C") ? "D" : "C"}
+                close={(message) => {
+                  if (message) error(message);
+                  go("");
+                  refresh();
+                }}
+              />
+            )}
+          </>
+        )}
+      </main>
+    </>
+  );
+}
+function RenameAlias({
+  site,
+  close,
+  upgrade,
+}: {
+  site: Site;
+  close: () => void;
+  upgrade: () => void;
+}) {
+  const defaultName = site.alias || site.id;
+  const [name, setName] = useState(site.custom_alias || "");
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState("");
+  const normalized = name.trim().toLowerCase();
+  const valid = !normalized || /^[a-z0-9_][a-z0-9_-]{0,31}$/.test(normalized);
+
+  async function save(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!valid || saving) return;
+    setSaving(true);
+    setMessage("");
+    try {
+      await call("rename-alias", { site, custom_alias: normalized });
+      close();
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="overlay">
+      <section role="dialog" aria-modal="true" aria-label="修改回连名称">
+        <h2>修改回连名称</h2>
+        <form onSubmit={save}>
+          <p>
+            {site.label} · 默认名称 <code>{defaultName}</code>
+          </p>
+          <label>
+            自定义名称
+            <input
+              value={name}
+              placeholder={defaultName}
+              disabled={saving}
+              onChange={(e) => setName(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
+          <p>
+            英文字母、数字、短横线和下划线，最多 32
+            个字符。留空恢复默认。此前生成的命令仍可使用。
+          </p>
+          {message && (
+            <p className="warning" role="alert">
+              {message}
+            </p>
+          )}
+          <div className="actions">
+            <button type="button" disabled={saving} onClick={close}>
+              取消
+            </button>
+            {message.includes("版本较旧") && (
+              <button type="button" onClick={upgrade}>
+                更新管理脚本
+              </button>
+            )}
+            <button
+              type="submit"
+              className="primary"
+              disabled={!valid || saving}
+            >
+              {saving ? "正在保存…" : "保存名称"}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
+const browserActions = { install: "安装", update: "更新", remove: "卸载" };
+type BrowserAction = keyof typeof browserActions;
+function Pair({
+  name,
+  close,
+  existing,
+  refreshManager = false,
+  desktop = false,
+  browserAction,
+  changePassword = false,
+}: {
+  name: string;
+  close: (message?: string) => void;
+  changePassword?: boolean;
+  existing?: Site;
+  refreshManager?: boolean;
+  desktop?: boolean;
+  browserAction?: BrowserAction;
+}) {
+  const [s, set] = useState(existing || { ...blank, label: name }),
+    [password, pwd] = useState(""),
+    [identity, key] = useState(""),
+    [err, error] = useState(""),
+    [loading, busy] = useState(false);
+  const [creating, setCreating] = useState(false),
+    [userPassword, setUserPassword] = useState(""),
+    [repeat, setRepeat] = useState("");
+  const passwordForm = changePassword || creating;
+  const mismatch = userPassword !== repeat;
+  const invalid =
+    passwordForm &&
+    (mismatch ||
+      ((changePassword || userPassword.length > 0) &&
+        (!userPassword.trim() ||
+          new TextEncoder().encode(userPassword).length > 511)));
+  async function next() {
+    if (invalid || loading) return;
+    busy(true);
+    error("");
+    try {
+      if (!s.pin) {
+        set({ ...s, pin: await call<string>("fingerprint", { site: s }) });
+        return;
+      }
+      const input = { site: s, password, identity };
+      if (browserAction) {
+        close(
+          await call<string>("falkon_package", {
+            ...input,
+            action: browserAction,
+          }),
+        );
+        return;
+      }
+      if (desktop) {
+        close(await call<string>("rdp_install", input));
+        return;
+      }
+      if (changePassword) {
+        await call("set_password", { ...input, user_password: userPassword });
+        close(
+          "已设置 " + s.user + " 的系统密码。SSH 登录策略和回连密钥保持不变。",
+        );
+        return;
+      }
+      if (existing) {
+        await call(refreshManager ? "refresh" : "upgrade", input);
+        close();
+        return;
+      }
+      const result = await call<{ missing?: boolean; warning?: string }>(
+        "prepare",
+        creating
+          ? { ...input, create: true, user_password: userPassword }
+          : input,
+      );
+      if (result.missing) {
+        setCreating(true);
+        return;
+      }
+      close(
+        result.warning ||
+          (creating && userPassword
+            ? "已创建普通用户并设置密码，正在验证回连。"
+            : undefined),
+      );
+    } catch (e) {
+      error(String(e));
+    } finally {
+      busy(false);
+    }
+  }
+  return (
+    <div className="overlay">
+      <section>
+        <h2>
+          <Server />
+          {browserAction
+            ? browserActions[browserAction] + " Falkon"
+            : desktop
+              ? "安装 Xfce 远程桌面"
+              : changePassword
+                ? "设置 / 修改普通用户密码"
+                : creating
+                  ? "确认创建普通用户"
+                  : refreshManager
+                    ? "更新云端管理脚本"
+                    : existing
+                      ? "升级回连命令"
+                      : "添加 Ubuntu 服务器"}
+        </h2>
+        <p>
+          {browserAction ? (
+            <>
+              将在 {s.label} 使用管理员 {s.admin}{" "}
+              {browserActions[browserAction]} Ubuntu 系统软件包
+              Falkon。此操作影响该服务器上的所有用户。卸载会保留个人浏览器配置。
+            </>
+          ) : desktop ? (
+            <>
+              将在 {s.label}（{s.host}）使用管理员 {s.admin} 安装系统软件并启用
+              xrdp 开机启动。桌面账号为 {s.user}。服务默认监听 TCP
+              3389，服务器上其他可登录账号也可能使用。请先在云安全组中将来源限制为你的公网
+              IP。应用不会修改防火墙或安全组。管理员凭据仅用于本次安装。
+            </>
+          ) : passwordForm ? (
+            <>
+              <strong>
+                {s.label} · {s.user}@{s.host}:{s.port}
+              </strong>
+              <br />
+              {creating
+                ? "服务器上没有此账号。两栏留空将仅使用密钥。"
+                : "管理员 " +
+                  s.admin +
+                  " 验证通过后会覆盖该普通用户原密码，无需输入旧密码。"}
+            </>
+          ) : refreshManager ? (
+            "当前服务器使用旧版脚本。验证 " +
+            s.admin +
+            " 后，仅更新 " +
+            s.host +
+            " 上 " +
+            s.user +
+            " 的管理脚本。不会更改回连命令或重新安装软件。管理员凭据只用于本次更新。"
+          ) : existing ? (
+            "将在 " +
+            s.host +
+            " 为 " +
+            s.user +
+            " 新增主机名别名，更新配套管理脚本，保留原命令和密钥。管理员 " +
+            s.admin +
+            " 仅用于本次升级。"
+          ) : (
+            "首次部署将配置专用 SSH 密钥和普通账号管理脚本。管理员密码仅本次使用。"
+          )}
+        </p>
+        <fieldset disabled={loading} className="grid grid-cols-2 gap-3">
+          {passwordForm && (
+            <>
+              <label>
+                普通用户新密码{creating ? "（可选）" : ""}
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={userPassword}
+                  onChange={(e) => setUserPassword(e.target.value)}
+                />
+              </label>
+              <label>
+                确认新密码
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={repeat}
+                  onChange={(e) => setRepeat(e.target.value)}
+                />
+              </label>
+              <div className="col-span-2">
+                {mismatch && repeat && (
+                  <p className="danger">两次输入的密码不一致</p>
+                )}
+                {userPassword.length > 0 &&
+                  (!userPassword.trim() ||
+                    new TextEncoder().encode(userPassword).length > 511) && (
+                    <p className="danger">密码不能全为空格或超过 511 字节。</p>
+                  )}
+                <p>
+                  密码仅用于本次操作。请设置独立的强密码。能否通过 SSH
+                  使用密码登录取决于服务器现有策略。软件继续使用密钥。
+                </p>
+              </div>
+            </>
+          )}
+          {!existing &&
+            !creating &&
+            (
+              [
+                ["label", "服务器名称"],
+                ["host", "IP 或域名"],
+                ["port", "SSH 端口"],
+                ["remote", "回连端口"],
+                ["admin", "管理员"],
+                ["user", "普通用户"],
+              ] as const
+            ).map(([k, label]) => (
+              <label key={k}>
+                {label}
+                <input
+                  value={s[k]}
+                  onChange={(e) =>
+                    set({
+                      ...s,
+                      [k]:
+                        typeof s[k] === "number"
+                          ? Number(e.target.value)
+                          : e.target.value,
+                      pin: "",
+                    })
+                  }
+                />
+              </label>
+            ))}
+          <label>
+            {identity ? "管理员私钥口令（可留空）" : "管理员密码"}
+            {passwordForm && " · " + s.admin}
+            <input
+              type="password"
+              autoComplete="off"
+              value={password}
+              onChange={(e) => pwd(e.target.value)}
+            />
+          </label>
+          <label>
+            认证方式
+            <button
+              onClick={async () => {
+                key(identity ? "" : (await open()) || "");
+                pwd("");
+              }}
+            >
+              {identity ? "改用密码" : "选择 SSH 私钥"}
+            </button>
+          </label>
+        </fieldset>
+        {identity && <p>{identity} · 非 root 账号需要免密 sudo</p>}
+        {s.pin && !existing && !creating && (
+          <div className="warning">
+            请与服务器控制台核对主机指纹，确认后将授权此服务器使用本机当前账户执行命令、读写文件，包括个人数据。请只授权可信的服务器。
+            <br />
+            {s.pin}
+          </div>
+        )}
+        {err && <p className="danger">{err}</p>}
+        <div className="actions">
+          <button disabled={loading} onClick={() => close()}>
+            取消
+          </button>
+          <button
+            className="primary"
+            disabled={loading || !s.label || invalid}
+            onClick={next}
+          >
+            {loading
+              ? "处理中…"
+              : browserAction
+                ? "验证并" + browserActions[browserAction]
+                : desktop
+                  ? "验证并安装桌面"
+                  : changePassword
+                    ? "验证并设置密码"
+                    : creating
+                      ? userPassword
+                        ? "创建、设置密码并部署"
+                        : "仅用密钥创建并部署"
+                      : existing
+                        ? refreshManager
+                          ? "验证并更新"
+                          : "验证并升级"
+                        : s.pin
+                          ? "指纹一致，授权并部署"
+                          : "读取主机指纹"}
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+const catalog = {
+  gh: "GitHub CLI",
+  node: "Node.js LTS · npm",
+  claude: "Claude Code CLI",
+  cloudcli: "CloudCLI · Claude Code UI",
+};
+type Tool = keyof typeof catalog;
+type SoftwareReport = { report: string; checkedAt: number };
+function Manage({ site, back }: { site: Site; back: () => void }) {
+  const [text, update] = useState(""),
+    [selected, select] = useState<Tool[]>([]),
+    [err, error] = useState(""),
+    [loading, busy] = useState(false);
+  const [report, setReport] = useState(""),
+    [refreshDialog, showRefresh] = useState(false);
+  const [passwordDialog, showPasswordDialog] = useState(false),
+    [notice, setNotice] = useState("");
+  const [webMessage, webNote] = useState(""),
+    [webUrl, setWebUrl] = useState("");
+  const [claudeMessage, setClaudeMessage] = useState("");
+  const [desktopDialog, showDesktop] = useState(false);
+  const [browserDialog, showBrowser] = useState<BrowserAction>();
+  const [falkonSelected, chooseFalkon] = useState(false);
+  const [desktopSelected, chooseDesktop] = useState(false);
+  const [checkedAt, setCheckedAt] = useState<number>();
+  const [detecting, setDetecting] = useState(false);
+  const [scanError, setScanError] = useState("");
+  const [followTask, setFollowTask] = useState(false);
+  const request = (action: string) => call<string>("manage", { site, action });
+  const applyReport = ({ report, checkedAt }: SoftwareReport) => {
+    update(report);
+    setCheckedAt(checkedAt);
+  };
+  const scan = async (): Promise<SoftwareReport> =>
+    demo
+      ? { report: await request("status"), checkedAt: Date.now() / 1000 }
+      : call<SoftwareReport>("manage", { site, action: "status" });
+  async function detect() {
+    setDetecting(true);
+    setScanError("");
+    try {
+      applyReport(await scan());
+    } catch (e) {
+      setScanError(String(e));
+    } finally {
+      setDetecting(false);
+    }
+  }
+  useEffect(() => {
+    let done = false;
+    setDetecting(true);
+    async function initialScan() {
+      if (!demo) {
+        const cached = await call<SoftwareReport | null>("software-cache", {
+          site,
+        }).catch(() => null);
+        if (cached && !done) applyReport(cached);
+      }
+      try {
+        const result = await scan();
+        if (!done) applyReport(result);
+      } catch (e) {
+        if (!done) setScanError(String(e));
+      } finally {
+        if (!done) setDetecting(false);
+      }
+    }
+    void initialScan();
+    return () => {
+      done = true;
+    };
+  }, [site.id]);
+  const [head, log = ""] = text.split(/^LOG\r?$/m),
+    lines = head.split(/\r?\n/),
+    web = lines.includes("WEB_ON"),
+    lock =
+      loading || detecting || followTask || lines.includes("BUSY") || !text;
+  const hasActiveTask =
+    followTask ||
+    lines.includes("BUSY") ||
+    lines.includes("FALKON_RUNNING") ||
+    lines.some((line) => line.startsWith("RDP running "));
+  const canPollTasks = lines.includes("TASK_STATUS_V1");
+  useEffect(() => {
+    if (!hasActiveTask || detecting || demo) return;
+    let cancelled = false;
+    let timer: number;
+    const activityLine =
+      /^(BUSY$|WEB_ON$|RDP(?: |_)|JOB_FAILED\||FALKON_RUNNING$|FALKON_LOG\|)/;
+    async function pollTask() {
+      try {
+        if (canPollTasks) {
+          const activity = await request("task-status");
+          if (cancelled) return;
+          update((previous) => {
+            const snapshot = previous.split(/^LOG\r?$/m)[0];
+            return (
+              snapshot
+                .split(/\r?\n/)
+                .filter((line) => line && !activityLine.test(line))
+                .join("\n") +
+              "\n" +
+              activity
+            );
+          });
+          if (/^(BUSY$|RDP running |FALKON_RUNNING$)/m.test(activity)) {
+            setFollowTask(true);
+            return;
+          }
+        }
+        const result = await scan();
+        if (!cancelled) {
+          applyReport(result);
+          setFollowTask(false);
+          setScanError("");
+        }
+      } catch (e) {
+        if (!cancelled) setScanError(String(e));
+      } finally {
+        if (!cancelled) timer = window.setTimeout(pollTask, 3000);
+      }
+    }
+    timer = window.setTimeout(pollTask, 3000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [hasActiveTask, canPollTasks, detecting, site.id]);
+  const info = (k: Tool) =>
+    lines.find((x) => x.startsWith("ITEM|" + k + "|"))?.split("|") || [];
+  const softwareJobsReady = demo || lines.includes("SOFTWARE_JOBS_V2");
+  const desktopReady = lines.includes("RDP_STATE ready");
+  const falkonAvailable = lines.includes("FALKON_V1");
+  const falkonVersion = lines
+    .find((line) => line.startsWith("FALKON_VERSION|"))
+    ?.slice("FALKON_VERSION|".length);
+  const falkonPending = falkonSelected && falkonAvailable && !falkonVersion;
+  const falkonLog = lines
+    .filter((line) => line.startsWith("FALKON_LOG|"))
+    .map((line) => line.slice("FALKON_LOG|".length))
+    .join("\n");
+  const taskLog = [
+    log.trim(),
+    falkonLog.trim() ? "Falkon\n" + falkonLog.trim() : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  const desktopProgress = lines.find((x) => x.startsWith("RDP running "));
+  const desktopError = lines.find((x) => x.startsWith("RDP failed "));
+  const desktopAvailable = lines.includes("RDP_V1");
+  const desktopPending =
+    desktopSelected && !desktopReady && !desktopProgress && desktopAvailable;
+  const installed = (k: Tool) => !!info(k)[2] && info(k)[2] !== "missing";
+  const todo = (Object.keys(catalog) as Tool[]).filter(
+    (k) => selected.includes(k) && !installed(k),
+  );
+  async function run(action: string, tools: Tool[] = []) {
+    if (
+      action === "install" &&
+      tools.includes("cloudcli") &&
+      !installed("node") &&
+      !tools.includes("node")
+    ) {
+      if (!confirm("CloudCLI 需要 Node.js。是否先安装 Node.js LTS 和 npm？"))
+        return;
+      tools = ["node", ...tools];
+    }
+    if (
+      ["restart", "stop", "remove"].includes(action) &&
+      !confirm(
+        action === "remove"
+          ? "卸载 " + catalog[tools[0]] + "？将保留配置和项目，可能中断会话。"
+          : "此操作可能中断当前会话，继续？",
+      )
+    )
+      return;
+    if (tools.length && !softwareJobsReady) return;
+    busy(true);
+    error("");
+    try {
+      if (["start", "restart", "stop"].includes(action)) {
+        webNote(
+          action === "stop" ? "正在停止…" : "正在启动并验证 SSH 网页转发…",
+        );
+        setWebUrl("");
+      }
+      const v = await request(
+        tools.length ? "job " + action + " " + tools.join(" ") : action,
+      );
+      if (action === "env-check" || action === "env-repair") {
+        setReport(v);
+        return;
+      }
+      if (action === "claude-repair") setClaudeMessage(v);
+      if (!demo && (action === "start" || action === "restart")) {
+        const url = "http://127.0.0.1:" + v;
+        setWebUrl(url);
+        try {
+          await openUrl(url);
+          webNote("已请求浏览器打开网页。若未弹出，可复制本机地址。");
+        } catch {
+          webNote("网页已就绪，浏览器未能自动打开，请复制本机地址。");
+        }
+      }
+      if (action === "stop") webNote("已停止");
+      select([]);
+      if (tools.length && !demo) setFollowTask(true);
+      else await detect();
+    } catch (e) {
+      if (["start", "stop", "restart"].includes(action))
+        webNote(String(e) || "启动请求未完成");
+      error(String(e));
+    } finally {
+      busy(false);
+    }
+  }
+  return (
+    <>
+      <button onClick={back}>
+        <ArrowLeft />
+        连接总览
+      </button>
+      <header>
+        <div>
+          <h1>管理 {site.label}</h1>
+          <p>
+            {site.user}@{site.host} · 普通用户
+          </p>
+        </div>
+        <button
+          className="primary"
+          disabled={
+            lock ||
+            (!desktopPending &&
+              !falkonPending &&
+              (!softwareJobsReady || !todo.length))
+          }
+          onClick={() =>
+            desktopPending
+              ? showDesktop(true)
+              : falkonPending
+                ? showBrowser("install")
+                : run("install", todo)
+          }
+        >
+          安装所选 (
+          {todo.length + Number(desktopPending) + Number(falkonPending)})
+        </button>
+      </header>
+      {err && <div className="warning">{err}</div>}
+      {!demo && (
+        <section>
+          <header>
+            <h2>普通用户账号</h2>
+            <button
+              disabled={loading || lines.includes("BUSY")}
+              onClick={() => {
+                setNotice("");
+                showPasswordDialog(true);
+              }}
+            >
+              设置 / 修改密码
+            </button>
+          </header>
+          <p>{site.user} · 专用密钥连接。修改密码不影响密钥回连。</p>
+          {notice && <div role="status">{notice}</div>}
+        </section>
+      )}
+      {browserDialog && (
+        <Pair
+          existing={site}
+          name={site.label}
+          browserAction={browserDialog}
+          close={(message) => {
+            showBrowser(undefined);
+            if (message) {
+              chooseFalkon(false);
+              setNotice(message);
+              setFollowTask(true);
+            }
+          }}
+        />
+      )}
+      {desktopDialog && (
+        <Pair
+          existing={site}
+          name={site.label}
+          desktop
+          close={(message) => {
+            showDesktop(false);
+            if (message) {
+              chooseDesktop(false);
+              setNotice(message);
+              setFollowTask(true);
+            }
+          }}
+        />
+      )}
+      {passwordDialog && (
+        <Pair
+          existing={site}
+          name={site.label}
+          changePassword
+          close={(message) => {
+            showPasswordDialog(false);
+            setNotice(message || "");
+          }}
+        />
+      )}
+      {refreshDialog && (
+        <Pair
+          name={site.label}
+          existing={site}
+          refreshManager
+          close={() => {
+            showRefresh(false);
+            void detect();
+          }}
+        />
+      )}
+      {!demo && (
+        <section>
+          <h2>终端环境</h2>
+          {text &&
+            /Windows/.test(navigator.userAgent) &&
+            !lines.includes("PROBE_TRANSPORT_V1") && (
+              <div className="warning">
+                更新管理脚本后，回连验证只检查 SSH 身份，不打开 Windows 命令或
+                SFTP 会话。
+                <button disabled={lock} onClick={() => showRefresh(true)}>
+                  更新管理脚本
+                </button>
+              </div>
+            )}
+          {text && !lines.includes("SOFTWARE_PATHS_V2") && (
+            <div className="warning">
+              旧脚本可能漏掉 Office Bridge
+              安装的软件。更新管理脚本即可重新扫描，再点「检测并修复环境」同步终端路径。
+              <button disabled={lock} onClick={() => showRefresh(true)}>
+                更新管理脚本
+              </button>
+            </div>
+          )}
+          {!text ? (
+            <p>正在读取服务器信息…</p>
+          ) : !lines.includes("ENV_V1") ? (
+            <>
+              <p>
+                此连接使用旧版云端脚本。更新后即可检测和修复，不需要重新配对。
+              </p>
+              <button disabled={lock} onClick={() => showRefresh(true)}>
+                更新管理脚本
+              </button>
+            </>
+          ) : (
+            <>
+              <p>
+                分别验证新 Bash 终端与非交互 SSH
+                命令。修复会备份并更新当前用户的 Bash
+                启动文件，无需重装软件。已打开的终端需重新登录。
+              </p>
+              <div className="actions">
+                <button disabled={lock} onClick={() => run("env-check")}>
+                  仅检测
+                </button>
+                <button disabled={lock} onClick={() => run("env-repair")}>
+                  检测并修复环境
+                </button>
+              </div>
+              {loading && <p>正在处理，请稍候…</p>}
+              {report && <pre>{report}</pre>}
+            </>
+          )}
+        </section>
+      )}
+      <section>
+        <h2>
+          <Box />
+          软件目录
+        </h2>
+        <div className="actions">
+          <button
+            disabled={detecting || loading || hasActiveTask}
+            onClick={() => void detect()}
+          >
+            检测安装信息
+          </button>
+          <small>
+            {detecting
+              ? "正在检测…"
+              : checkedAt
+                ? "上次检测 " + new Date(checkedAt * 1000).toLocaleString()
+                : "暂无检测记录"}
+          </small>
+        </div>
+        {scanError && (
+          <p className="warning">
+            检测失败 {scanError}
+            {checkedAt ? " · 显示上次检测记录" : ""}
+          </p>
+        )}
+        <p>勾选后点击安装。已有安装会保留，账号登录需自行完成。</p>
+        {text && !demo && !canPollTasks && (
+          <div className="warning">
+            更新云端管理脚本后，已建立的反向隧道可复用同一条 SSH
+            会话，任务期间可单独读取日志。
+            <button disabled={lock} onClick={() => showRefresh(true)}>
+              更新管理脚本
+            </button>
+          </div>
+        )}
+        {!demo && (
+          <article>
+            <div className="flex items-center gap-3">
+              <input
+                type="checkbox"
+                aria-label="选择 Xfce 远程桌面"
+                checked={desktopReady || !!desktopPending}
+                disabled={
+                  lock ||
+                  !desktopAvailable ||
+                  desktopReady ||
+                  !!desktopProgress ||
+                  !!selected.length ||
+                  falkonPending
+                }
+                onChange={(e) => chooseDesktop(e.target.checked)}
+              />
+              <div className="grow">
+                <strong>Ubuntu 22.04 桌面 · Xfce + xrdp</strong>
+                <p>
+                  {!text
+                    ? "查询中…"
+                    : !desktopAvailable
+                      ? "请先更新管理脚本以读取桌面状态"
+                      : desktopProgress
+                        ? "安装中 · " + desktopProgress.slice(12)
+                        : desktopError
+                          ? "未就绪 · " + desktopError.slice(11)
+                          : desktopReady
+                            ? "已安装 · 服务器正在监听 TCP 3389"
+                            : "未安装 · TCP 3389"}
+                </p>
+              </div>
+              {text && !desktopAvailable && (
+                <button disabled={lock} onClick={() => showRefresh(true)}>
+                  更新管理脚本
+                </button>
+              )}
+              {desktopError && (
+                <button
+                  disabled={lock || !!selected.length}
+                  onClick={() => showDesktop(true)}
+                >
+                  重试安装
+                </button>
+              )}
+              {desktopReady && (
+                <button
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(site.host + ":3389");
+                      setNotice("已复制远程桌面地址");
+                    } catch {
+                      setNotice("请手动复制远程桌面地址");
+                    }
+                  }}
+                >
+                  复制地址
+                </button>
+              )}
+            </div>
+            {desktopReady ? (
+              <p>
+                Windows 按 Win + R，输入 mstsc，连接 {site.host}:3389。选择
+                Xorg，使用 {site.user}{" "}
+                的系统密码登录。云安全组和防火墙需允许你的公网 IP 访问 TCP
+                3389。
+              </p>
+            ) : (
+              <p>
+                系统软件需单独勾选并验证管理员身份。安装后使用 Windows
+                远程桌面登录。
+              </p>
+            )}
+            {lines.includes("RDP_PASSWORD") && (
+              <p>
+                请在上方「设置 / 修改密码」为 {site.user} 设置桌面登录密码。
+              </p>
+            )}
+            {desktopError && (
+              <p>
+                管理员可查看安装日志{" "}
+                <code>journalctl -u stone-bridge-rdp -n 50</code>
+              </p>
+            )}
+          </article>
+        )}
+        {!demo && (
+          <article>
+            <div className="flex items-center gap-3">
+              <input
+                type="checkbox"
+                aria-label="选择 Falkon 浏览器"
+                checked={!!falkonVersion || falkonPending}
+                disabled={
+                  lock ||
+                  !falkonAvailable ||
+                  !!falkonVersion ||
+                  desktopPending ||
+                  !!selected.length
+                }
+                onChange={(e) => chooseFalkon(e.target.checked)}
+              />
+              <div className="grow">
+                <strong>Falkon 浏览器</strong>
+                <p>
+                  {!text
+                    ? "查询中…"
+                    : !falkonAvailable
+                      ? "请先更新管理脚本"
+                      : lines.includes("FALKON_RUNNING")
+                        ? "正在处理软件包…"
+                        : falkonVersion
+                          ? "已安装 · " + falkonVersion
+                          : "未安装"}
+                </p>
+              </div>
+              {text && !falkonAvailable && (
+                <button disabled={lock} onClick={() => showRefresh(true)}>
+                  更新管理脚本
+                </button>
+              )}
+              {falkonAvailable && falkonVersion && (
+                <button disabled={lock} onClick={() => showBrowser("update")}>
+                  更新
+                </button>
+              )}
+              {falkonAvailable && falkonVersion && (
+                <button disabled={lock} onClick={() => showBrowser("remove")}>
+                  卸载
+                </button>
+              )}
+            </div>
+            <p>安装后在 Ubuntu 远程桌面的应用菜单打开 Falkon。</p>
+          </article>
+        )}
+        {(Object.keys(catalog) as Tool[]).map((k) => {
+          const [, , source, login, version] = info(k),
+            has = installed(k),
+            manageable = source === "managed" || source === "legacy",
+            failedAction = lines
+              .find((x) => x.startsWith("JOB_FAILED|" + k + "|"))
+              ?.split("|")[2];
+          return (
+            <article key={k}>
+              <div className="flex items-center gap-3">
+                <input
+                  type="checkbox"
+                  checked={has || selected.includes(k)}
+                  disabled={
+                    has ||
+                    lock ||
+                    !softwareJobsReady ||
+                    desktopPending ||
+                    falkonPending
+                  }
+                  onChange={(e) =>
+                    select(
+                      e.target.checked
+                        ? [...selected, k]
+                        : selected.filter((x) => x !== k),
+                    )
+                  }
+                />
+                <div className="grow">
+                  <strong>{catalog[k]}</strong>
+                  <p>
+                    {!source
+                      ? "查询中…"
+                      : has
+                        ? (source === "managed"
+                            ? "已安装"
+                            : source === "legacy"
+                              ? "已识别旧目录安装"
+                              : "已有安装") +
+                          " · " +
+                          (version || "版本未识别")
+                        : "未安装"}{" "}
+                    {login === "yes"
+                      ? " · 已登录"
+                      : login === "check"
+                        ? " · 请检查登录"
+                        : login === "browser"
+                          ? " · 网页登录"
+                          : ""}
+                  </p>
+                </div>
+                {failedAction && (
+                  <button
+                    className="danger"
+                    disabled={
+                      lock ||
+                      (failedAction === "remove" &&
+                        k === "node" &&
+                        installed("cloudcli"))
+                    }
+                    onClick={() => run(failedAction, [k])}
+                  >
+                    失败 · 重试
+                  </button>
+                )}
+                {manageable && (
+                  <>
+                    <button
+                      disabled={lock || !softwareJobsReady}
+                      onClick={() => run("update", [k])}
+                    >
+                      更新
+                    </button>
+                    <button
+                      disabled={
+                        lock ||
+                        !softwareJobsReady ||
+                        (k === "node" && installed("cloudcli"))
+                      }
+                      onClick={() => run("remove", [k])}
+                    >
+                      卸载
+                    </button>
+                  </>
+                )}
+              </div>
+              {source === "existing" && softwareJobsReady && (
+                <p>此版本由外部安装方式管理，请使用原安装方式更新或卸载。</p>
+              )}
+              {k === "node" && installed("cloudcli") && (
+                <p>CloudCLI 依赖 Node.js，暂不能卸载。</p>
+              )}
+              {k === "claude" && has && (
+                <>
+                  {!demo && !lines.includes("CLAUDE_V1") && (
+                    <div className="warning">
+                      Claude
+                      使用了隔离的旧安装目录。请先更新云端管理脚本，再修复为当前用户的原生安装。
+                      <button disabled={lock} onClick={() => showRefresh(true)}>
+                        更新管理脚本
+                      </button>
+                    </div>
+                  )}
+                  <div className="actions">
+                    <button
+                      disabled={lock || (!demo && !lines.includes("CLAUDE_V1"))}
+                      onClick={() => {
+                        setClaudeMessage("");
+                        run("claude-repair");
+                      }}
+                    >
+                      修复 Claude 安装
+                    </button>
+                  </div>
+                  {claudeMessage && <pre>{claudeMessage}</pre>}
+                </>
+              )}
+              {k === "cloudcli" && has && (
+                <>
+                  {!demo && !lines.includes("WEB_V2") && (
+                    <div className="warning">
+                      旧版管理脚本使用了 CloudCLI
+                      不支持的启动参数。请先更新脚本，保留软件和回连配置。
+                      <button disabled={lock} onClick={() => showRefresh(true)}>
+                        更新管理脚本
+                      </button>
+                    </div>
+                  )}
+                  <div className="actions">
+                    <b>{web ? "运行中" : "未启动"}</b>
+                    <button
+                      disabled={lock || (!demo && !lines.includes("WEB_V2"))}
+                      onClick={() => run("start")}
+                    >
+                      打开 CloudCLI
+                    </button>
+                    {web && (
+                      <>
+                        <button
+                          disabled={
+                            lock || (!demo && !lines.includes("WEB_V2"))
+                          }
+                          onClick={() => run("restart")}
+                        >
+                          重启
+                        </button>
+                        <button disabled={lock} onClick={() => run("stop")}>
+                          停止
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  {webMessage && <p role="status">{webMessage}</p>}
+                  {webUrl && (
+                    <div className="code">
+                      <code>{webUrl}</code>
+                      <button
+                        onClick={() =>
+                          navigator.clipboard
+                            .writeText(webUrl)
+                            .then(() => webNote("本机地址已复制"))
+                            .catch(() => webNote("请手动复制地址"))
+                        }
+                      >
+                        复制地址
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </article>
+          );
+        })}
+      </section>
+      <section>
+        <h2>
+          <SquareTerminal />
+          任务日志 {hasActiveTask ? "· 执行中" : ""}
+        </h2>
+        <pre>{taskLog || "暂无任务"}</pre>
+      </section>
+    </>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

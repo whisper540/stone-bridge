@@ -1,0 +1,81 @@
+export const demo = location.hash === "#demo";
+const states = ["C", "D"].map((label) => ({
+  id: "demo-" + label,
+  label,
+  enabled: false,
+  removed: false,
+  web: false,
+  tools: new Set<string>(label === "C" ? ["gh"] : ["node"]),
+  log: "",
+}));
+export async function simulate(
+  op: string,
+  input: { site?: { id: string }; action?: string },
+) {
+  if (op === "list")
+    return {
+      user: "office",
+      ready: true,
+      standard: true,
+      sites: states
+        .filter((s) => !s.removed)
+        .map((s) => ({
+          site: {
+            id: s.id,
+            label: s.label,
+            user: "office",
+            host: s.label.toLowerCase() + ".example.invalid",
+            port: 22,
+            remote: 2222,
+            enabled: s.enabled,
+            revoked: false,
+          },
+          verified: s.enabled,
+          message: s.enabled ? "模拟连接已建立" : "模拟连接已断开",
+          command: "示例 · " + s.label + "（无实际命令）",
+        })),
+    };
+  if (op === "all") {
+    states.forEach((s) => (s.enabled = false));
+    return;
+  }
+  const s = states.find((x) => x.id === input.site?.id);
+  if (!s) throw Error("体验模式不支持真实配对");
+  if (op === "revoke") {
+    s.removed = true;
+    return;
+  }
+  if (op === "start" || op === "stop") {
+    s.enabled = op === "start";
+    return;
+  }
+  if (op !== "manage") throw Error("未知操作");
+  const [act, job, ...tools] = (input.action || "").split(" ");
+  if (act === "status")
+    return ["gh", "node", "claude", "cloudcli"]
+      .map(
+        (t) =>
+          "ITEM|" +
+          t +
+          (s.tools.has(t) ? "|managed|unknown|演示版本" : "|missing|unknown|"),
+      )
+      .concat(s.web ? ["WEB_ON"] : [], ["LOG", s.log])
+      .join("\n");
+  if (act === "job") {
+    s.log = tools
+      .map((t) => {
+        if (job === "remove") {
+          s.tools.delete(t);
+          if (t === "cloudcli") s.web = false;
+        } else {
+          s.tools.add(t);
+        }
+        return "模拟 " + job + " · " + t + " 完成";
+      })
+      .join("\n");
+  } else {
+    s.web = act !== "stop";
+    s.log = s.web ? "模拟服务已启动，体验模式不会打开网页" : "模拟服务已停止";
+  }
+  return "";
+}

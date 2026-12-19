@@ -1,0 +1,1154 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use base64::{
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    Engine,
+};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::Manager;
+mod account;
+mod aliases;
+mod tray;
+type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+static EXITING: AtomicBool = AtomicBool::new(false);
+const PROBE_UPDATE_REQUIRED: &str =
+    "等待更新管理脚本。请在管理页验证管理员身份，更新后将自动重连。";
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Site {
+    id: String,
+    label: String,
+    alias: String,
+    custom_alias: String,
+    host: String,
+    port: u16,
+    user: String,
+    admin: String,
+    pin: String,
+    public: String,
+    remote: u16,
+    enabled: bool,
+    revoked: bool,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Input {
+    site: Site,
+    password: String,
+    user_password: String,
+    identity: String,
+    create: bool,
+    action: String,
+    custom_alias: String,
+}
+struct Process(Child);
+struct TemporaryKey(PathBuf);
+impl Drop for TemporaryKey {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[derive(Default)]
+struct Link {
+    tunnel: Option<Process>,
+    replies: Option<mpsc::Receiver<String>>,
+    daemon: Option<Process>,
+    web: Option<Process>,
+    web_port: u16,
+    message: String,
+    retry: Option<Instant>,
+    verified: bool,
+    awaiting_probe_update: bool,
+}
+impl Link {
+    fn stop(&mut self) {
+        self.tunnel = None;
+        self.replies = None;
+        self.daemon = None;
+        self.verified = false;
+        self.retry = None;
+        self.awaiting_probe_update = false;
+    }
+    fn alive(&mut self) -> bool {
+        self.tunnel
+            .as_mut()
+            .is_some_and(|p| matches!(p.0.try_wait(), Ok(None)))
+            && self
+                .daemon
+                .as_mut()
+                .is_some_and(|p| matches!(p.0.try_wait(), Ok(None)))
+    }
+}
+struct Core {
+    root: PathBuf,
+    bin: PathBuf,
+    user: String,
+    standard: bool,
+    links: Mutex<HashMap<String, Arc<LinkSlot>>>,
+}
+#[derive(Default)]
+struct LinkSlot {
+    state: Mutex<Link>,
+    verified: AtomicBool,
+}
+impl std::ops::Deref for LinkSlot {
+    type Target = Mutex<Link>;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+fn command(path: impl AsRef<Path>) -> Command {
+    let mut cmd = Command::new(path.as_ref());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+fn run(c: &mut Command) -> Res<String> {
+    let out = c.stdin(Stdio::null()).output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr)
+            .trim()
+            .to_string()
+            .into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+// Drain both SSH output streams before waiting for the remote channel to close.
+fn command_channel(session: &ssh2::Session) -> Res<ssh2::Channel> {
+    let mut ch = session.channel_session()?;
+    ch.handle_extended_data(ssh2::ExtendedData::Merge)?;
+    Ok(ch)
+}
+fn finish_command(ch: &mut ssh2::Channel) -> Res<(String, i32)> {
+    let mut output = Vec::new();
+    ch.read_to_end(&mut output)?;
+    ch.wait_eof()?;
+    ch.wait_close()?;
+    Ok((
+        String::from_utf8_lossy(&output).into_owned(),
+        ch.exit_status()?,
+    ))
+}
+fn checked(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && !s.starts_with('-')
+}
+fn validate(s: &Site) -> Res<()> {
+    if !checked(&s.id)
+        || !checked(&s.user)
+        || !checked(&s.admin)
+        || s.user == s.admin
+        || s.user == "root"
+        || s.host.is_empty()
+        || s.host.starts_with('-')
+        || s.host.len() > 253
+        || !s
+            .host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-:".contains(&c))
+        || s.port == 0
+        || s.remote < 1024
+    {
+        return Err("检查地址、端口和账号，普通账号不能使用 root 或与管理员相同".into());
+    }
+    Ok(())
+}
+fn free_port() -> Res<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+fn vault(id: &str) -> Res<keyring::Entry> {
+    Ok(keyring::Entry::new(
+        if id.starts_with("ob-") {
+            "OfficeBridge"
+        } else {
+            "stone-bridge"
+        },
+        id,
+    )?)
+}
+fn pair(host: &Site) -> Res<(ssh2::Session, String, String)> {
+    let addr = (host.host.as_str(), host.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or("无法解析地址")?;
+    let mut session = ssh2::Session::new()?;
+    session.set_timeout(18000);
+    session.set_tcp_stream(TcpStream::connect_timeout(&addr, Duration::from_secs(9))?);
+    session.handshake()?;
+    let (key, _) = session.host_key().ok_or("服务器没有主机密钥")?;
+    let n = u32::from_be_bytes(key.get(..4).ok_or("无效主机密钥")?.try_into()?) as usize;
+    let alg = std::str::from_utf8(key.get(4..4 + n).ok_or("无效主机密钥")?)?;
+    let line = format!("{} {}", alg, STANDARD.encode(key));
+    let print = format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(key)));
+    Ok((session, print, line))
+}
+fn shell(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+fn pubkey(s: &str) -> Res<String> {
+    let mut it = s.split_whitespace();
+    if it.next() != Some("ssh-ed25519") {
+        return Err("需要 ED25519 公钥".into());
+    }
+    let data = it.next().ok_or("缺少公钥")?;
+    let raw = STANDARD.decode(data)?;
+    if raw.len() != 51 || !raw.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20") {
+        return Err("公钥无效".into());
+    }
+    Ok(format!("ssh-ed25519 {data}"))
+}
+impl Core {
+    fn db(&self) -> Res<Connection> {
+        let db = Connection::open(self.root.join("bridge.sqlite"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        Ok(db)
+    }
+    fn sites(&self) -> Res<Vec<Site>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare("SELECT data FROM sites ORDER BY rowid")?;
+        let mut r = Vec::new();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            r.push(serde_json::from_str(&row?)?)
+        }
+        Ok(r)
+    }
+    fn save(&self, s: &Site) -> Res<()> {
+        self.db()?.execute(
+            "INSERT INTO sites VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+            rusqlite::params![s.id, serde_json::to_string(s)?],
+        )?;
+        Ok(())
+    }
+    fn link(&self, id: &str) -> Arc<LinkSlot> {
+        self.links
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+    fn tool(&self, name: &str) -> PathBuf {
+        self.bin
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    }
+    fn dir(&self, s: &Site) -> PathBuf {
+        self.root.join(&s.id)
+    }
+    fn generate(&self, path: &Path) -> Res<String> {
+        if !path.exists() {
+            run(command(self.tool("ssh-keygen"))
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(path))?;
+        }
+        pubkey(&fs::read_to_string(path.with_extension("pub"))?)
+    }
+    fn prepare(&self, input: Input, mode: &str) -> Res<Value> {
+        account::validate_change(mode, input.create, &input.user_password)?;
+        let mut s = input.site;
+        validate(&s)?;
+        if !self.standard || !checked(&self.user) {
+            return Err(
+                "请以非提权方式运行应用，账户名请使用小写英文、数字、短横线或下划线".into(),
+            );
+        }
+        let (session, pin, line) = pair(&s)?;
+        if pin != s.pin {
+            return Err("SSH 主机指纹不匹配，请重新核验".into());
+        }
+        if input.identity.is_empty() {
+            session.userauth_password(&s.admin, &input.password)?
+        } else {
+            session.userauth_pubkey_file(
+                &s.admin,
+                None,
+                Path::new(&input.identity),
+                Some(&input.password),
+            )?
+        }
+        if mode == "set_password" {
+            account::set(
+                &session,
+                &s,
+                &input.identity,
+                &input.password,
+                &input.user_password,
+            )?;
+            return Ok(json!({"changed":true}));
+        }
+        let sudo = if s.admin == "root" {
+            ""
+        } else if input.identity.is_empty() {
+            "sudo -S -p '' "
+        } else {
+            "sudo -n "
+        };
+        let manager = STANDARD.encode(include_str!("manager.sh").replace('\r', ""));
+        if matches!(mode, "rdp_install" | "falkon_package") {
+            let (body, expected, task) = if mode == "rdp_install" {
+                (include_str!("rdp.sh"), "RDP_STARTED", "桌面安装")
+            } else {
+                if !matches!(input.action.as_str(), "install" | "update" | "remove") {
+                    return Err("不支持的 Falkon 操作".into());
+                }
+                (include_str!("falkon.sh"), "FALKON_STARTED", "Falkon 任务")
+            };
+            let (brand, key_id) = if s.id.starts_with("ob-") {
+                ("office-bridge", &s.id)
+            } else {
+                ("stone-bridge", &s.alias)
+            };
+            if !checked(key_id) {
+                return Err("配对别名无效".into());
+            }
+            let mut ch = command_channel(&session)?;
+            let script = shell(&body.replace('\r', ""));
+            let public = shell(&pubkey(&s.public)?);
+            let action = shell(&input.action);
+            ch.exec(&format!(
+                "{sudo}/bin/bash -c {script} bridge {} {brand} {key_id} {public} {action}",
+                s.user
+            ))?;
+            if !sudo.is_empty() && input.identity.is_empty() {
+                writeln!(ch, "{}", input.password)?;
+            }
+            ch.send_eof()?;
+            let (out, status) = finish_command(&mut ch)?;
+            if status != 0 || !out.lines().any(|line| line == expected) {
+                return Err(format!("未启动{task}。{out}").into());
+            }
+            return Ok(json!(format!("已提交{task}，请查看软件目录中的进度。")));
+        }
+        if mode == "upgrade" || mode == "refresh" {
+            if (mode == "upgrade" && !s.alias.is_empty()) || s.revoked {
+                return Err("该连接无需升级".into());
+            }
+            let (brand, alias) = if mode == "upgrade" {
+                ("office-bridge", self.reserve_name(&s.id)?)
+            } else if s.id.starts_with("ob-") {
+                ("office-bridge", s.id.clone())
+            } else {
+                ("stone-bridge", s.alias.clone())
+            };
+            if !checked(&alias) {
+                return Err("无效别名".into());
+            }
+            let (body, arg1, arg2, expected) = if mode == "refresh" {
+                (
+                    include_str!("refresh.sh"),
+                    brand,
+                    &alias,
+                    "MANAGER_UPDATED".to_owned(),
+                )
+            } else {
+                (
+                    include_str!("upgrade.sh"),
+                    s.id.as_str(),
+                    &alias,
+                    format!("ALIAS {alias}"),
+                )
+            };
+            let script = STANDARD.encode(body.replace('\r', ""));
+            let mut ch = command_channel(&session)?;
+            ch.exec(&format!("{sudo}bash -c 'echo {script} | base64 -d | bash -s -- \"$@\"' bridge {} {} {} {} {}",s.user,arg1,arg2,manager,shell(&pubkey(&s.public)?)))?;
+            if !sudo.is_empty() && input.identity.is_empty() {
+                writeln!(ch, "{}", input.password)?;
+            }
+            ch.send_eof()?;
+            let (out, status) = finish_command(&mut ch)?;
+            if status != 0 || !out.lines().any(|v| v == expected) {
+                return Err(format!("升级失败，保留原命令 {out}").into());
+            }
+            if mode == "refresh" {
+                return Ok(json!("管理脚本已更新"));
+            }
+            s.alias = alias;
+            self.save(&s)?;
+            return Ok(json!(s.login_command()));
+        }
+        if !input.create {
+            let mut check = command_channel(&session)?;
+            check.exec(&format!("getent passwd {} >/dev/null", s.user))?;
+            check.send_eof()?;
+            let (output, status) = finish_command(&mut check)?;
+            if status == 2 {
+                return Ok(json!({"missing":true}));
+            }
+            if status != 0 {
+                return Err(format!("检查普通用户失败 {output}").into());
+            }
+        }
+        s.id = format!("sb-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        let dir = self.dir(&s);
+        fs::create_dir(&dir)?;
+        let public = self.generate(&dir.join("client"))?;
+        let private = fs::read_to_string(dir.join("client"))?;
+        fs::remove_file(dir.join("client"))?;
+        let host = self.generate(&dir.join("host"))?;
+        let script = STANDARD.encode(include_str!("setup.sh").replace('\r', ""));
+        s.alias = self.reserve_name(&s.id)?;
+        let mut ch = command_channel(&session)?;
+        let args = format!(
+            "{} {} {} {} {} {} {} \"$SSH_CONNECTION\" {}",
+            s.user,
+            s.alias,
+            s.remote,
+            self.user,
+            shell(&public),
+            shell(&host),
+            if input.create { "yes" } else { "no" },
+            manager
+        );
+        let cmd =
+            format!("{sudo}bash -c 'echo {script} | base64 -d | bash -s -- \"$@\"' bridge {args}");
+        ch.exec(&cmd)?;
+        if !sudo.is_empty() && input.identity.is_empty() {
+            writeln!(ch, "{}", input.password)?;
+        }
+        ch.send_eof()?;
+        let (stdout, status) = finish_command(&mut ch)?;
+        if status != 0 {
+            return Err(format!("部署失败 {stdout}").into());
+        }
+        if stdout.lines().any(|x| x == "NEED_USER") {
+            fs::remove_dir_all(&dir)?;
+            return Ok(json!({"missing":true}));
+        }
+        s.public = pubkey(
+            stdout
+                .lines()
+                .find_map(|x| x.strip_prefix("DEVICE "))
+                .ok_or("未取得普通用户的设备公钥")?,
+        )?;
+        fs::write(dir.join("known"), format!("{} {line}\n", s.id))?;
+        vault(&s.id)?.set_password(&private)?;
+        s.enabled = false;
+        s.revoked = false;
+        self.save(&s)?;
+        if !input.user_password.is_empty() {
+            if !stdout.lines().any(|line| line == "SB_CREATED") {
+                return Ok(
+                    json!({"id":s.id,"warning":"已配对，但未确认账号是本次创建的，未改密码。请在管理页核对。"}),
+                );
+            }
+            if let Err(e) = account::set(
+                &session,
+                &s,
+                &input.identity,
+                &input.password,
+                &input.user_password,
+            ) {
+                return Ok(
+                    json!({"id":s.id,"warning":format!("账号已创建并配对。{e}。请在管理页单独设置密码。")}),
+                );
+            }
+        }
+        Ok(json!({"id":s.id}))
+    }
+    fn ssh(&self, s: &Site) -> Res<Command> {
+        let dir = self.dir(s);
+        let mut c = command(self.tool("ssh"));
+        c.current_dir(&dir).args([
+            "-F",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "UserKnownHostsFile=known",
+            "-o",
+            "GlobalKnownHostsFile=none",
+            "-o",
+            &format!("HostKeyAlias={}", s.id),
+            "-o",
+            "ServerAliveInterval=20",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-i",
+            "client",
+            "-p",
+            &s.port.to_string(),
+            "-l",
+            &s.user,
+        ]);
+        Ok(c)
+    }
+    fn remote(&self, s: &Site, action: &str) -> Res<String> {
+        run(self.ssh(s)?.args([&s.host, action]))
+    }
+    fn remote_on_link(&self, s: &Site, link: &mut Link, action: &str) -> Res<String> {
+        if !link.alive() || link.replies.is_none() {
+            return self.remote(s, action);
+        }
+        let response: Res<(i32, String)> = (|| {
+            let input = link
+                .tunnel
+                .as_mut()
+                .and_then(|p| p.0.stdin.as_mut())
+                .ok_or("SSH 管理通道已关闭")?;
+            writeln!(input, "{action}")?;
+            input.flush()?;
+            let response = link
+                .replies
+                .as_ref()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(150))?;
+            let (code, encoded) = response
+                .trim_end_matches(['\r', '\n'])
+                .strip_prefix("SB_RESULT ")
+                .and_then(|line| line.split_once(' '))
+                .ok_or("SSH 管理通道返回无效响应")?;
+            Ok((
+                code.parse()?,
+                String::from_utf8_lossy(&STANDARD.decode(encoded)?)
+                    .trim()
+                    .to_owned(),
+            ))
+        })();
+        match response {
+            Ok((0, output)) => Ok(output),
+            Ok((code, output)) if output.is_empty() => {
+                Err(format!("云端操作失败（{code}）").into())
+            }
+            Ok((_, output)) => Err(output.into()),
+            Err(error) => {
+                link.stop();
+                Err(format!("SSH 管理通道中断，未自动重发操作。{error}").into())
+            }
+        }
+    }
+    fn connect(&self, s: &Site, l: &mut Link) -> Res<()> {
+        l.stop();
+        let dir = self.dir(s);
+        restore_key(&dir, &s.id)?;
+        if cfg!(windows) {
+            match self.remote(s, "probe-method") {
+                Ok(value) if value == "PROBE_TRANSPORT_V1" => {}
+                Ok(_) => return Err(PROBE_UPDATE_REQUIRED.into()),
+                Err(e) if e.to_string().is_empty() => return Err(PROBE_UPDATE_REQUIRED.into()),
+                Err(e) => return Err(e),
+            }
+        }
+        let local = free_port()?;
+        let config = dir.join("sshd_config");
+        let base = dir.to_string_lossy().replace('\\', "/");
+        if base.contains(['\n', '\r', '"', '%']) {
+            return Err("本机目录包含不支持的字符".into());
+        }
+        fs::write(dir.join("allowed"), format!("{}\n", pubkey(&s.public)?))?;
+        let mut conf=format!("Port {local}\nListenAddress 127.0.0.1\nHostKey \"{base}/host\"\nAuthorizedKeysFile \"{base}/allowed\"\nPidFile \"{base}/pid\"\nAllowUsers {}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods publickey\nDisableForwarding yes\nPermitUserEnvironment no\nSubsystem sftp internal-sftp\n",self.user);
+        if cfg!(target_os = "macos") {
+            conf += &format!(
+                "SshdSessionPath \"{}\"\nSshdAuthPath \"{}\"\n",
+                self.tool("sshd-session").display(),
+                self.tool("sshd-auth").display()
+            );
+        }
+        fs::write(&config, conf)?;
+        run(command(self.tool("sshd")).arg("-t").arg("-f").arg(&config))?;
+        l.daemon = Some(Process(
+            command(self.tool("sshd"))
+                .args(["-D", "-e", "-f"])
+                .arg(config)
+                .stderr(fs::File::create(dir.join("sshd.log"))?)
+                .stdin(Stdio::null())
+                .spawn()?,
+        ));
+        let mut tunnel = self.ssh(s)?;
+        let shared = self
+            .remote(s, "session-capability")
+            .is_ok_and(|out| out == "SB_SESSION_V1");
+        if !shared {
+            tunnel.arg("-N");
+        }
+        tunnel
+            .args([
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-R",
+                &format!("127.0.0.1:{}:127.0.0.1:{local}", s.remote),
+                &s.host,
+            ])
+            .stderr(fs::File::create(dir.join("forward.log"))?);
+        if shared {
+            tunnel
+                .arg("bridge-session")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+        } else {
+            tunnel.stdin(Stdio::null());
+        }
+        let mut process = Process(tunnel.spawn()?);
+        if shared {
+            let stdout = process.0.stdout.take().ok_or("缺少 SSH 管理通道输出")?;
+            let (send, receive) = mpsc::channel();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match (&mut reader).take(400_000).read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if !line.ends_with('\n') => break,
+                        Ok(_) => {
+                            if send.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            if receive.recv_timeout(Duration::from_secs(15))?.trim() != "SB_SESSION_V1" {
+                return Err("SSH 管理通道未就绪".into());
+            }
+            l.replies = Some(receive);
+        } else {
+            thread::sleep(Duration::from_millis(1200));
+        }
+        l.tunnel = Some(process);
+        if !l.alive() {
+            return Err(format!(
+                "启动失败 {} {}",
+                tail(&dir.join("sshd.log")),
+                tail(&dir.join("forward.log"))
+            )
+            .into());
+        }
+        let probe_action = if cfg!(windows) {
+            "probe-transport"
+        } else {
+            "probe"
+        };
+        let result = self.remote_on_link(s, l, probe_action)?;
+        if !l.alive() || result.rsplit('\\').next().unwrap_or("").to_lowercase() != self.user {
+            return Err("回连账户验证失败".into());
+        }
+        l.message = format!("已验证 · {result}");
+        l.verified = true;
+        Ok(())
+    }
+}
+fn web_ready(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .is_err()
+    {
+        return false;
+    }
+    if write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut header = [0u8; 12];
+    stream.read_exact(&mut header).is_ok()
+        && (header.starts_with(b"HTTP/1.1 ") || header.starts_with(b"HTTP/1.0 "))
+        && matches!(header[9], b'2' | b'3')
+}
+fn tail(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn restore_key(dir: &Path, id: &str) -> Res<()> {
+    let key = vault(id)?.get_password()?;
+    let path = dir.join("client");
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&path)?.write_all(key.as_bytes())?;
+    Ok(())
+}
+
+impl Core {
+    fn link_status(&self, s: &Site) -> (bool, String) {
+        let link = self.link(&s.id);
+        let status = if let Ok(mut l) = link.try_lock() {
+            let verified = s.enabled && !s.revoked && l.verified && l.alive();
+            link.verified.store(verified, Ordering::Relaxed);
+            (verified, l.message.clone())
+        } else {
+            (
+                s.enabled && !s.revoked && link.verified.load(Ordering::Relaxed),
+                "处理中…".into(),
+            )
+        };
+        status
+    }
+    fn reconnect(&self, s: &Site, l: &mut Link) {
+        self.link(&s.id).verified.store(false, Ordering::Relaxed);
+        if let Err(e) = self.connect(s, l) {
+            l.stop();
+            let _ = self.clear(s, l);
+            if e.to_string() == PROBE_UPDATE_REQUIRED {
+                l.message = e.to_string();
+                l.awaiting_probe_update = true;
+            } else {
+                l.message = format!("{e} · 15 秒后重试");
+                l.retry = Some(Instant::now() + Duration::from_secs(15));
+            }
+        }
+        self.link(&s.id)
+            .verified
+            .store(l.verified, Ordering::Relaxed);
+    }
+    fn clear(&self, s: &Site, l: &mut Link) -> Res<()> {
+        l.stop();
+        l.message = "已断开".into();
+        for name in ["allowed", "client"] {
+            let p = self.dir(s).join(name);
+            if p.exists() {
+                fs::remove_file(p)?;
+            }
+        }
+        Ok(())
+    }
+    fn dispatch(&self, op: &str, input: Input) -> Res<Value> {
+        if op == "list" {
+            let mut rows = vec![];
+            for s in self.sites()? {
+                let (verified, message) = self.link_status(&s);
+                rows.push(json!({"site":s,"message":message,"verified":verified,"command":s.login_command()}));
+            }
+            return Ok(
+                json!({"sites":rows,"user":self.user,"standard":self.standard&&checked(&self.user),"ready":(["ssh","sshd","ssh-keygen"].iter().all(|n|self.tool(n).is_file()))}),
+            );
+        }
+        if op == "fingerprint" {
+            validate(&input.site)?;
+            return Ok(json!(pair(&input.site)?.1));
+        }
+        if op == "prepare" {
+            return self.prepare(input, "prepare");
+        }
+        if op == "all" {
+            for s in self.sites()? {
+                self.dispatch(
+                    "stop",
+                    Input {
+                        site: s,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            return Ok(Value::Null);
+        }
+        let link = self.link(&input.site.id);
+        let mut l = link.lock().unwrap();
+        let mut s = self
+            .sites()?
+            .into_iter()
+            .find(|s| s.id == input.site.id)
+            .ok_or("找不到服务器")?;
+        validate(&s)?;
+        if s.revoked && !matches!(op, "stop" | "revoke") {
+            return Err("已撤销，请完成云端清理".into());
+        }
+        match op {
+            "upgrade" | "refresh" | "set_password" | "rdp_install" | "falkon_package" => {
+                let result = self.prepare(Input { site: s, ..input }, op);
+                if result.is_ok() && op == "refresh" {
+                    l.awaiting_probe_update = false;
+                    l.retry = None;
+                }
+                return result;
+            }
+            "rename-alias" => {
+                let name = input.custom_alias.trim().to_ascii_lowercase();
+                if !name.is_empty() && !checked(&name) {
+                    return Err("名称最多 32 个字符，仅支持英文字母、数字、短横线和下划线，并且不能以短横线开头".into());
+                }
+                if name.is_empty() || name == s.alias {
+                    s.custom_alias.clear();
+                } else if name != s.custom_alias {
+                    let dir = self.dir(&s);
+                    let key = dir.join("client");
+                    if !key.exists() {
+                        restore_key(&dir, &s.id)?;
+                    }
+                    let _temporary_key = (!l.alive()).then(|| TemporaryKey(key));
+                    let out = self
+                        .remote_on_link(&s, &mut l, &format!("rename-alias {name}"))
+                        .map_err(|e| {
+                            if e.to_string().is_empty() || e.to_string() == "云端操作失败（126）"
+                            {
+                                "云端管理脚本版本较旧，请先更新管理脚本，再保存自定义名称。".into()
+                            } else {
+                                e
+                            }
+                        })?;
+                    if out != format!("ALIAS_SAVED {name}") {
+                        return Err("云端未确认自定义名称".into());
+                    }
+                    s.custom_alias = name;
+                }
+                self.save(&s)?;
+                return Ok(json!(s.login_command()));
+            }
+            "start" => {
+                if !self.standard {
+                    return Err("请使用非提权方式启动".into());
+                }
+                s.enabled = true;
+                self.save(&s)?;
+                l.retry = None;
+                l.awaiting_probe_update = false;
+                l.message = "正在建立反向隧道".into();
+            }
+            "stop" | "revoke" => {
+                s.enabled = false;
+                if op == "revoke" {
+                    s.revoked = true;
+                    s.public.clear();
+                }
+                self.save(&s)?;
+                self.clear(&s, &mut l)?;
+                link.verified.store(false, Ordering::Relaxed);
+                if s.revoked && op == "revoke" {
+                    l.web = None;
+                    let dir = self.dir(&s);
+                    restore_key(&dir, &s.id)?;
+                    let result = self.remote(&s, "revoke");
+                    fs::remove_file(dir.join("client"))?;
+                    result.map_err(|e| format!("本机已停用，云端清理待重试 {e}"))?;
+                    vault(&s.id)?.delete_credential()?;
+                    self.db()?
+                        .execute("DELETE FROM sites WHERE id=?1", [&s.id])?;
+                    self.db()?
+                        .execute("DELETE FROM software_cache WHERE id=?1", [&s.id])?;
+                    fs::remove_dir_all(dir)?;
+                }
+            }
+            "software-cache" => {
+                let cached = self.db()?;
+                let mut query =
+                    cached.prepare("SELECT report, checked_at FROM software_cache WHERE id=?1")?;
+                let mut rows = query.query([&s.id])?;
+                return Ok(match rows.next()? {
+                    Some(row) => {
+                        json!({"report":row.get::<_,String>(0)?,"checkedAt":row.get::<_,i64>(1)?})
+                    }
+                    None => Value::Null,
+                });
+            }
+            "manage" => {
+                let a = input.action.as_str();
+                let args = a.split_whitespace().collect::<Vec<_>>();
+                if !matches!(
+                    a,
+                    "start"
+                        | "stop"
+                        | "restart"
+                        | "status"
+                        | "task-status"
+                        | "env-check"
+                        | "env-repair"
+                        | "claude-repair"
+                ) && !(args.len() >= 3
+                    && args[0] == "job"
+                    && matches!(args[1], "install" | "update" | "remove")
+                    && args[2..]
+                        .iter()
+                        .all(|v| matches!(*v, "gh" | "node" | "claude" | "cloudcli")))
+                {
+                    return Err("不支持的操作".into());
+                }
+                let key = self.dir(&s).join("client");
+                if !key.exists() {
+                    restore_key(&self.dir(&s), &s.id)?;
+                }
+                let _temporary_key = (!l.alive()).then(|| TemporaryKey(key));
+                let out = self.remote_on_link(&s, &mut l, a)?;
+                if a == "status" {
+                    let report = out
+                        .split("\nLOG\n")
+                        .next()
+                        .unwrap_or("")
+                        .lines()
+                        .filter(|line| {
+                            *line != "BUSY"
+                                && !line.starts_with("RDP running ")
+                                && *line != "FALKON_RUNNING"
+                                && !line.starts_with("FALKON_LOG|")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let checked_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_secs();
+                    self.db()?.execute(
+                        "INSERT INTO software_cache VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET report=excluded.report, checked_at=excluded.checked_at",
+                        rusqlite::params![s.id,report,checked_at],
+                    )?;
+                    return Ok(json!({"report":out,"checkedAt":checked_at}));
+                }
+                if a == "env-repair" {
+                    let report = self
+                        .remote_on_link(&s, &mut l, "env-check")
+                        .map_err(|e| format!("{out}，重新验证失败 {e}"))?;
+                    return Ok(json!(format!("{out}\n{report}")));
+                }
+                if a == "stop" {
+                    l.web = None
+                }
+                if matches!(a, "start" | "restart") {
+                    l.web = None;
+                    let port = free_port()?;
+                    let mut p = Process(
+                        self.ssh(&s)?
+                            .args([
+                                "-N",
+                                "-o",
+                                "ExitOnForwardFailure=yes",
+                                "-L",
+                                &format!("127.0.0.1:{port}:127.0.0.1:3001"),
+                                &s.host,
+                            ])
+                            .stdin(Stdio::null())
+                            .spawn()?,
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(150));
+                        if p.0.try_wait()?.is_some() {
+                            return Err("本地转发失败".into());
+                        }
+                        if web_ready(port) && p.0.try_wait()?.is_none() {
+                            l.web = Some(p);
+                            l.web_port = port;
+                            return Ok(json!(port));
+                        }
+                    }
+                    return Err(
+                        "CloudCLI 已监听，但通过 SSH 转发访问首页超时或返回异常，请检查服务日志"
+                            .into(),
+                    );
+                }
+                return Ok(json!(out));
+            }
+            _ => return Err("未知请求".into()),
+        }
+        Ok(Value::Null)
+    }
+}
+#[tauri::command]
+async fn office(
+    core: tauri::State<'_, Arc<Core>>,
+    op: String,
+    input: Value,
+) -> Result<Value, String> {
+    let c = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        c.dispatch(
+            &op,
+            serde_json::from_value(input).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[cfg(windows)]
+mod privilege;
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let mut root = app.path().app_local_data_dir()?;
+            let legacy = root.with_file_name("com.officebridge.desktop");
+            if !root.join("bridge.sqlite").exists() && legacy.join("bridge.sqlite").is_file() {
+                root = legacy;
+            }
+            fs::create_dir_all(&root)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+            }
+            let instance = fs::OpenOptions::new().create(true).truncate(false)
+                .read(true).write(true).open(root.join("instance.lock"))?;
+            instance.try_lock().map_err(|_| "stone-bridge 已在运行，请从托盘打开主界面")?;
+            app.manage(instance);
+            #[cfg(windows)]
+            let (user, standard) = (
+                std::env::var("USERNAME")?.to_lowercase(),
+                privilege::unelevated()?,
+            );
+            #[cfg(unix)]
+            let (user, standard) = {
+                let user = run(command("/usr/bin/id").arg("-un")).map_err(|e| e.to_string())?;
+                let effective_uid: u32 = run(command("/usr/bin/id").arg("-u"))
+                    .map_err(|e| e.to_string())?
+                    .parse()?;
+                let real_uid: u32 = run(command("/usr/bin/id").arg("-ru"))
+                    .map_err(|e| e.to_string())?
+                    .parse()?;
+                let unelevated = effective_uid != 0
+                    && effective_uid == real_uid
+                    && std::env::var_os("SUDO_UID").is_none();
+                (user, unelevated)
+            };
+            let mut bin = app.path().resource_dir()?.join("payload");
+            if cfg!(debug_assertions) && !bin.exists() {
+                bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("payload");
+            }
+            let c = Arc::new(Core {
+                root,
+                bin,
+                user,
+                standard,
+                links: Default::default(),
+            });
+            c.db().map_err(|e| e.to_string())?.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sites(id TEXT PRIMARY KEY,data TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS software_cache(id TEXT PRIMARY KEY, report TEXT NOT NULL, checked_at INTEGER NOT NULL);",
+            )?;
+            for mut site in c.sites().map_err(|e| e.to_string())? {
+                if site.enabled {
+                    site.enabled = false;
+                    c.save(&site).map_err(|e| e.to_string())?;
+                }
+                if site.alias.is_empty() && !site.revoked {
+                    c.reserve_name(&site.id).map_err(|e| e.to_string())?;
+                }
+            }
+            app.manage(c.clone());
+            tray::setup(app, c.clone())?;
+            thread::spawn(move || while !EXITING.load(Ordering::Relaxed) {
+                if c.standard {
+                    for s in c
+                        .sites()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|s| s.enabled && !s.revoked && validate(s).is_ok())
+                    {
+                        let link = c.link(&s.id);
+                        if let Ok(mut l) = link.try_lock() {
+                            if !l.awaiting_probe_update && !l.alive() && l.retry.is_none_or(|t| Instant::now() >= t) {
+                                l.retry = Some(Instant::now() + Duration::from_secs(30));
+                                let c = c.clone();
+                                thread::spawn(move || {
+                                    let link = c.link(&s.id);
+                                    let mut l = link.lock().unwrap();
+                                    if !EXITING.load(Ordering::Relaxed) && !l.alive()
+                                        && c.sites()
+                                            .unwrap_or_default()
+                                            .iter()
+                                            .any(|v| v.id == s.id && v.enabled && !v.revoked)
+                                    {
+                                        c.reconnect(&s, &mut l);
+                                    }
+                                });
+                            }
+                        };
+                    }
+                }
+                thread::sleep(Duration::from_secs(2));
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![office])
+        .build(tauri::generate_context!())
+        .expect("stone-bridge")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                EXITING.store(true, Ordering::Relaxed);
+                let c = app.state::<Arc<Core>>();
+                for s in c.sites().unwrap_or_default() {
+                    if validate(&s).is_ok() {
+                        let link = c.link(&s.id);
+                        let mut state = link.lock().unwrap();
+                        state.web = None;
+                        let _ = c.clear(&s, &mut state);
+                    }
+                }
+            }
+        });
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_injection() {
+        let mut s = Site {
+            id: "new".into(),
+            host: "server.example".into(),
+            port: 22,
+            remote: 2222,
+            user: "office".into(),
+            admin: "root".into(),
+            ..Default::default()
+        };
+        assert!(validate(&s).is_ok());
+        for bad in ["-F", "a b", "a;id", "x\n", "../x", ""] {
+            s.host = bad.into();
+            assert!(validate(&s).is_err());
+        }
+    }
+    #[test]
+    fn key_format() {
+        assert!(pubkey("ssh-ed25519 abcd").is_err());
+        assert!(!checked("../../"));
+        assert!(!checked("-x"));
+    }
+}
+
+#[cfg(test)]
+mod offline;

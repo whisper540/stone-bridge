@@ -1,0 +1,201 @@
+@import "tailwindcss" source(none);
+@source "./main.tsx";
+body {
+  font:
+    14px/1.65 "Segoe UI",
+    "Microsoft YaHei",
+    sans-serif;
+  background: #f4f7f7;
+  color: #163932;
+  overflow-wrap: anywhere;
+}
+aside {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: 206px;
+  padding: 32px 16px;
+  background: #103c36;
+  color: white;
+}
+aside h2 {
+  padding-left: 8px;
+  margin-bottom: 54px;
+}
+aside small {
+  color: #a4cbc1;
+  padding-left: 10px;
+}
+footer {
+  position: absolute;
+  bottom: 28px;
+}
+footer label {
+  display: flex;
+  gap: 8px;
+  margin: 10px;
+}
+main {
+  margin-left: 206px;
+  max-width: 1140px;
+  padding: 34px 4%;
+}
+header,
+.actions,
+.code,
+h2,
+button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+header,
+.code {
+  justify-content: space-between;
+}
+header {
+  margin: 14px 0;
+}
+h1 {
+  font-weight: 680;
+  font-size: 28px;
+}
+h2 {
+  font-size: 17px;
+  font-weight: 650;
+}
+button {
+  font-weight: 550;
+  padding: 8px 14px;
+  background: white;
+  border: 1px solid #d5e3de;
+  border-radius: 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  justify-content: center;
+}
+button:hover {
+  background: #ecf6f2;
+}
+button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+button svg {
+  width: 16px;
+  height: 18px;
+}
+aside button {
+  width: 100%;
+  justify-content: start;
+  border: none;
+  background: transparent;
+  margin-top: 7px;
+  padding: 12px;
+}
+aside button:hover,
+.chosen {
+  background: #27574e;
+}
+.primary {
+  background: #116b55;
+  color: white;
+  border-color: transparent;
+}
+.primary:hover {
+  background: #0b5644;
+}
+section {
+  padding: 22px 26px;
+  border-radius: 16px;
+  border: 1px solid #dde6e3;
+  background: white;
+  margin-bottom: 20px;
+  box-shadow: 0 3px 8px #244d4305;
+}
+section header {
+  margin: 0;
+}
+small,
+p {
+  color: #647a75;
+  font-size: 13px;
+}
+p {
+  margin: 5px 0;
+}
+b {
+  font-size: 12px;
+  border-radius: 18px;
+  padding: 4px 12px;
+  color: #186451;
+  background: #e4f6ed;
+}
+.danger {
+  color: #ab4032;
+}
+.actions {
+  margin-top: 16px;
+  flex-wrap: wrap;
+}
+.warning {
+  padding: 12px 16px;
+  background: #fff3df;
+  color: #87461c;
+  margin: 12px 0;
+  border-radius: 8px;
+}
+input {
+  accent-color: #11775f;
+}
+input:not([type="checkbox"]) {
+  padding: 7px 10px;
+  border: 1px solid #cbd9d5;
+  border-radius: 7px;
+  width: 100%;
+  display: block;
+}
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: #0b30298c;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 20px;
+}
+.overlay section {
+  max-width: 580px;
+}
+fieldset {
+  margin: 15px 0;
+}
+.empty {
+  text-align: center;
+  padding: 50px 20px;
+}
+.empty svg {
+  margin: 0 auto 16px;
+  color: #11775f;
+}
+.empty h2 {
+  justify-content: center;
+}
+article {
+  border-top: 1px solid #e5ece9;
+  padding: 16px 0;
+}
+.code,
+pre {
+  padding: 12px;
+  background: #f0f6f5;
+  border-radius: 8px;
+  font-size: 13px;
+}
+pre {
+  margin-top: 14px;
+  white-space: pre-wrap;
+  max-height: 280px;
+  overflow: auto;
+  background: #153732;
+  color: #c8ebe0;
+}

@@ -1,0 +1,94 @@
+name: Build installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            runner: windows-2025
+            artifact: windows-x64
+          - name: macOS Apple silicon
+            runner: macos-26
+            artifact: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Verify release version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          node -e 'const fs = require("node:fs"); const pkg = require("./package.json"); const config = require("./src-tauri/tauri.conf.json"); const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8"); const version = cargo.match(/^version\s*=\s*"([^"]+)"/m)?.[1]; if (pkg.version !== config.version || pkg.version !== version || process.env.GITHUB_REF_NAME !== `v${pkg.version}`) throw new Error("Release tag and app versions must match")'
+      - name: Set up Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          rustc --version
+      - run: npm ci
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm run package -- --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = node -p "require('./package.json').version"
+          $file = "src-tauri/target/release/bundle/nsis/stone-bridge_$($version)_x64-setup.exe"
+          if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing NSIS installer: $file" }
+          New-Item -ItemType Directory -Path artifacts | Out-Null
+          Copy-Item -LiteralPath $file -Destination artifacts
+      - name: Build and verify macOS installer
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          brew list --versions openssl@3 || brew install openssl@3
+          bash scripts/package-macos.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: installers
+      - name: Publish installers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s failglob
+          installers=(installers/windows-x64/*.exe installers/macos-arm64/*.dmg)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${installers[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" "${installers[@]}" --verify-tag --generate-notes
+          fi

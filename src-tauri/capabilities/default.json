@@ -1,0 +1,1 @@
+{"identifier":"desktop","windows":["main"],"permissions":["core:default","autostart:default","dialog:allow-open",{"identifier":"opener:allow-open-url","allow":[{"url":"http://127.0.0.1:*"}]}]}

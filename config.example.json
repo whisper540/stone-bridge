@@ -1,0 +1,19 @@
+{
+  "local_user": "office",
+  "c": {
+    "host": "c.example.com",
+    "ssh_port": 22,
+    "admin_user": "root",
+    "admin_identity": "",
+    "user": "office",
+    "reverse_port": 2222
+  },
+  "d": {
+    "host": "d.example.com",
+    "ssh_port": 22,
+    "admin_user": "root",
+    "admin_identity": "",
+    "user": "office",
+    "reverse_port": 2222
+  }
+}

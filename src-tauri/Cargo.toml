@@ -1,0 +1,28 @@
+[package]
+name="stone-bridge"
+version="0.1.16"
+edition="2021"
+[build-dependencies]
+tauri-build= { version = "2", features = [] }
+[dependencies]
+tauri= { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-opener="2"
+tauri-plugin-autostart="2"
+tauri-plugin-dialog="2"
+serde= {version="1",features= ["derive"] }
+serde_json="1"
+rusqlite= {version="0.37",features= ["bundled"] }
+keyring= {version="3",features= ["windows-native", "apple-native"] }
+uuid= {version="1",features= ["v4"] }
+sha2="0.10"
+base64="0.22"
+ssh2="0.9"
+[profile.dev]
+debug=0
+[profile.release]
+strip=true
+opt-level=1
+codegen-units=64
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Threading"] }
