@@ -36,7 +36,7 @@ Windows 免安装版从 v0.1.22 起支持原地升级。首次请解压新版 ZI
 
 ## 从源码构建
 
-安装 Node.js 22.12+、Rust stable 和本平台 Tauri 2 编译依赖。Windows 需要 MSVC C++ 工具与 Windows SDK。Mac Apple Silicon 需要 Xcode 命令行工具、Homebrew 和 openssl@3。在对应平台运行以下命令。
+安装 Node.js 22.12+、Rust stable 和本平台 Tauri 2 编译依赖。Windows 需要 MSVC C++ 工具与 Windows SDK。Apple 芯片 Mac 需要 Xcode 命令行工具。
 
 ~~~sh
 npm ci
@@ -46,7 +46,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 npm run tauri -- build --bundles nsis
 ~~~
 
-在 Apple 芯片 Mac 上，执行 `npm ci` 后运行 `bash scripts/package-macos.sh`。脚本下载并校验 OpenSSH Portable，构建应用并临时签名，再执行本机 SSH 登录测试和 DMG 校验。DMG 输出到 `artifacts/`，目前未经过 Apple 公证。根目录的 Python 旧草稿不参与构建。
+在 Apple 芯片 Mac 上，执行 `npm ci` 后运行 `bash scripts/package-macos.sh`。脚本下载并校验 OpenSSL 与 OpenSSH Portable，静态链接 OpenSSL，检查应用的动态库及系统版本要求，再执行本机 SSH 登录测试和 DMG 校验。CI 还会启动挂载后的应用。DMG 输出到 `artifacts/`，目前未经过 Apple 公证。根目录的 Python 旧草稿不参与构建。
 
 ## 待完成的实机验收
 

@@ -8,17 +8,49 @@ version=$(node -p "require('./package.json').version")
 mkdir -p artifacts
 artifact="$repo_dir/artifacts/stone-bridge_${version}_macos-arm64.dmg"
 work_dir=$(mktemp -d "$HOME/stone-bridge-package.XXXXXX")
-trap 'rm -rf -- "$work_dir"' EXIT
+mount_dir="$work_dir/mount"
+mounted=
+smoke_pid=
+cleanup() {
+  if [[ -n "$smoke_pid" ]]; then
+    kill "$smoke_pid" 2>/dev/null || true
+    wait "$smoke_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$mounted" ]]; then
+    hdiutil detach "$mount_dir" -quiet || return
+  fi
+  rm -rf -- "$work_dir"
+}
+trap cleanup EXIT
 
 npm run package -- --bundles app
 app=src-tauri/target/release/bundle/macos/stone-bridge.app
 test -d "$app"
-for binary in ssh sshd sshd-session sshd-auth ssh-keygen; do
-  codesign --force --sign - "$app/Contents/Resources/payload/$binary"
+payload="$repo_dir/$app/Contents/Resources/payload"
+executables=("$app/Contents/MacOS/stone-bridge")
+ssh_binaries=(ssh sshd sshd-session sshd-auth ssh-keygen)
+for binary in "${ssh_binaries[@]}"; do
+  executable="$payload/$binary"
+  codesign --force --sign - "$executable"
+  executables+=("$executable")
 done
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
-payload="$repo_dir/$app/Contents/Resources/payload"
+minimum=$(node -p "require('./src-tauri/tauri.conf.json').bundle.macOS.minimumSystemVersion")
+for executable in "${executables[@]}"; do
+  dependencies=$(otool -L "$executable")
+  external=$(printf '%s\n' "$dependencies" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print $1}')
+  if [[ -n "$external" ]]; then
+    printf 'Unexpected external dynamic libraries in %s:\n%s\n' "$executable" "$external" >&2
+    exit 1
+  fi
+  build_version=$(xcrun vtool -show-build "$executable")
+  minos=$(printf '%s\n' "$build_version" | awk '$1 == "minos" || $1 == "version" {print $2; exit}')
+  if [[ "$minos" != "$minimum" && "$minos" != "$minimum.0" ]]; then
+    printf 'Unexpected macOS deployment target in %s: expected %s, got %s\n' "$executable" "$minimum" "$minos" >&2
+    exit 1
+  fi
+done
 "$payload/ssh" -V
 test_dir=$(mktemp -d "$work_dir/sshd-check.XXXXXX")
 "$payload/ssh-keygen" -q -t ed25519 -N '' -f "$test_dir/host"
@@ -61,4 +93,20 @@ ditto "$app" "$image_root/stone-bridge.app"
 ln -s /Applications "$image_root/Applications"
 hdiutil create -ov -volname 'stone-bridge' -srcfolder "$image_root" -fs HFS+ -format UDZO "$artifact"
 hdiutil verify "$artifact"
+mkdir "$mount_dir"
+hdiutil attach "$artifact" -readonly -nobrowse -mountpoint "$mount_dir" -quiet
+mounted=1
+mounted_app="$mount_dir/stone-bridge.app"
+codesign --verify --deep --strict "$mounted_app"
+if [[ "${CI:-}" == true ]]; then
+  "$mounted_app/Contents/MacOS/stone-bridge" > "$work_dir/startup.log" 2>&1 &
+  smoke_pid=$!
+  sleep 6
+  if ! kill -0 "$smoke_pid" 2>/dev/null; then
+    cat "$work_dir/startup.log"
+    echo 'The application exited during startup from the mounted DMG.' >&2
+    exit 1
+  fi
+  echo 'The application started successfully from the mounted DMG.'
+fi
 printf 'Verified DMG: %s\n' "$artifact"

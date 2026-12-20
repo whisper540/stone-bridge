@@ -2,6 +2,7 @@
 set -eu
 dest=$1
 work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 version=10.6p2
 curl -fsSL "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-$version.tar.gz" -o openssh.tar.gz
@@ -18,10 +19,6 @@ perl -0pi -e '
 perl -0pi -e '
   s{(\tif \(sandbox_init\(kSBXProfilePureComputation, SANDBOX_NAMED,\n\t    &errmsg\) == -1\))}{#if HAVE_DECL_KSBXPROFILEPURECOMPUTATION\n$1\n#else\n\tif (sandbox_init("(version 1)(deny default)(allow sysctl-read)",\n\t    0, &errmsg) == -1)\n#endif} or die "Missing Darwin sandbox call";
 ' sandbox-darwin.c
-ssl=$(brew --prefix openssl@3)
-mkdir -p "$work/ssl/lib"
-ln -s "$ssl/include" "$work/ssl/include"
-cp "$ssl/lib/libcrypto.a" "$work/ssl/lib/"
-./configure --prefix="$work/install" --with-ssl-dir="$work/ssl" --with-privsep-user=nobody --with-privsep-path=/var/empty --with-sandbox=darwin
+./configure --prefix="$work/install" --with-ssl-dir="$OPENSSL_DIR" --with-privsep-user=nobody --with-privsep-path=/var/empty --with-sandbox=darwin
 make -j4
 cp ssh sshd sshd-session sshd-auth ssh-keygen LICENCE "$dest/"
