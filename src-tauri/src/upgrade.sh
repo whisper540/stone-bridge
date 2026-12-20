@@ -19,7 +19,7 @@ trap 'rm -f "$temp"' EXIT
 { echo "# stone-bridge $1"; sed "s/^Host $1$/Host $2/" config; } > "$temp"
 ssh -G -F "$temp" "$2" | grep -Fxq "hostkeyalias $1"
 mv "$temp" "$dest/config"
-printf '%s' "$3" | base64 -d > manager.new
+printf '%s' "$3" | base64 -d | gzip -dc > manager.new
 chmod 700 manager.new
 printf '%s\n' "$2" > shortcut
 mv manager.new manager

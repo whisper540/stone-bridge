@@ -3,7 +3,7 @@ set -euo pipefail
 export PYTHONUTF8=1
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-sed -n '/^configure_paths(){/,/^probe(){/p' src-tauri/src/manager.sh | sed '$d' > "$work/functions"
+sed -n '/^configure_paths(){/,/^probe() (/p' src-tauri/src/manager.sh | sed '$d' > "$work/functions"
 source "$work/functions"
 if [[ $(uname) == MINGW* ]]; then
   python3(){ { echo "import os; os.getuid=lambda: 0"; cat; } | python "$@"; }
@@ -28,13 +28,17 @@ for brand in office-bridge stone-bridge; do
   test "$(grep -c '^# >>> stone-bridge' "$HOME/.bashrc")" = 1
   test "$(find "$base" -name 'path-backup-*' | wc -l)" = 1
   incoming_path=$(PATH=/usr/bin:/bin /bin/bash --norc -c 'source "$HOME/.bashrc"; source "$HOME/.bashrc"; printf "%s" "$PATH"')
-  [[ "$incoming_path" == "$base/node/bin:$base/bin:$HOME/.local/bin:/usr/bin:/bin" ]]
+  [[ "$incoming_path" == "$HOME/.local/bin:$base/node/bin:$base/bin:/usr/bin:/bin" ]]
   (export PATH="$incoming_path"; check_environment) > "$work/result"
   cat "$work/result"
   test "$(grep -c '· 正常' "$work/result")" = 10
   (export PATH="$incoming_path"; incoming_path=/usr/bin:/bin; check_environment) > "$work/missing"
   grep -Fq "claude · 未找到" "$work/missing"
   grep -Fq "claude · 正常" "$work/missing"
+  runtime="$HOME/.local/share/stone-bridge/runtime/active"
+  mkdir -p "$runtime/node/bin" "$runtime/cloudcli/bin"
+  selected_path=$(PATH=/usr/bin:/bin /bin/bash --norc -c 'source "$HOME/.bashrc"; printf "%s" "$PATH"')
+  [[ "$selected_path" == "$runtime/node/bin:$runtime/cloudcli/bin:$incoming_path" ]]
   printf '# >>> stone-bridge PATH >>>\n' >> "$HOME/.profile"
   if configure_paths; then exit 1; fi
 done

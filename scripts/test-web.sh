@@ -6,6 +6,12 @@ sed -n '/^web_error(){/,/^status(){/p' src-tauri/src/manager.sh | sed '$d' > "$w
 source "$work/functions"
 cd "$work"
 brand=stone-bridge
+base="$work"
+runtime="$work/runtime"
+selected_node="$runtime/active/node"
+selected_cloud="$runtime/active/cloudcli"
+cloud_server=lib/node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js
+legacy_path=$PATH
 cloudcli(){ :; }
 sleep(){ /usr/bin/sleep 0.03; }
 running(){ [ -s web.pid ]; }

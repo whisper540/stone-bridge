@@ -463,6 +463,7 @@ function Pair({
   close,
   existing,
   refreshManager = false,
+  refreshAsUser = false,
   desktop = false,
   browserAction,
   changePassword = false,
@@ -472,6 +473,7 @@ function Pair({
   changePassword?: boolean;
   existing?: Site;
   refreshManager?: boolean;
+  refreshAsUser?: boolean;
   desktop?: boolean;
   browserAction?: BrowserAction;
 }) {
@@ -522,7 +524,7 @@ function Pair({
         return;
       }
       if (existing) {
-        await call(refreshManager ? "refresh" : "upgrade", input);
+        await call(refreshAsUser ? "refresh-user" : refreshManager ? "refresh" : "upgrade", input);
         close();
         return;
       }
@@ -593,6 +595,9 @@ function Pair({
                   s.admin +
                   " 验证通过后会覆盖该普通用户原密码，无需输入旧密码。"}
             </>
+          ) : refreshAsUser ? (
+            "使用 " + s.user + " 的普通账号 SSH 密码或私钥，更新 " + s.host +
+            " 上此配对的管理脚本。此操作不会安装软件或修改回连配置。"
           ) : refreshManager ? (
             "当前服务器使用旧版脚本。验证 " +
             s.admin +
@@ -680,7 +685,9 @@ function Pair({
               </label>
             ))}
           <label>
-            {identity ? "管理员私钥口令（可留空）" : "管理员密码"}
+            {refreshAsUser
+              ? identity ? "普通用户 SSH 私钥口令（可留空）" : "普通用户 SSH 密码"
+              : identity ? "管理员私钥口令（可留空）" : "管理员密码"}
             {passwordForm && " · " + s.admin}
             <input
               type="password"
@@ -701,7 +708,7 @@ function Pair({
             </button>
           </label>
         </fieldset>
-        {identity && <p>{identity} · 非 root 账号需要免密 sudo</p>}
+        {identity && <p>{identity}{!refreshAsUser && " · 非 root 账号需要免密 sudo"}</p>}
         {s.pin && !existing && !creating && (
           <div className="warning">
             请与服务器控制台核对主机指纹，确认后将授权此服务器使用本机当前账户执行命令、读写文件，包括个人数据。请只授权可信的服务器。
@@ -759,6 +766,7 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
     [loading, busy] = useState(false);
   const [report, setReport] = useState(""),
     [refreshDialog, showRefresh] = useState(false);
+  const [refreshAsUser, setRefreshAsUser] = useState(false);
   const [passwordDialog, showPasswordDialog] = useState(false),
     [notice, setNotice] = useState("");
   const [webMessage, webNote] = useState(""),
@@ -772,6 +780,8 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
   const [detecting, setDetecting] = useState(false);
   const [scanError, setScanError] = useState("");
   const [followTask, setFollowTask] = useState(false);
+  const [nodeVersionOpen, setNodeVersionOpen] = useState(false);
+  const [nodeVersion, setNodeVersion] = useState("");
   const request = (action: string) => call<string>("manage", { site, action });
   const applyReport = ({ report, checkedAt }: SoftwareReport) => {
     update(report);
@@ -875,6 +885,9 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
   const info = (k: Tool) =>
     lines.find((x) => x.startsWith("ITEM|" + k + "|"))?.split("|") || [];
   const softwareJobsReady = demo || lines.includes("SOFTWARE_JOBS_V2");
+  const runtimeReady = demo || lines.includes("NODE_RUNTIME_V1");
+  const runtimeRepair = !demo && !lines.includes("NODE_LIBATOMIC_V1") && log.includes("libatomic.so.1");
+  const managedCloud = demo || lines.includes("CLOUD_RUNTIME_ACTIVE");
   const desktopReady = lines.includes("RDP_STATE ready");
   const falkonAvailable = lines.includes("FALKON_V1");
   const falkonVersion = lines
@@ -897,19 +910,29 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
   const desktopPending =
     desktopSelected && !desktopReady && !desktopProgress && desktopAvailable;
   const installed = (k: Tool) => !!info(k)[2] && info(k)[2] !== "missing";
+  const managedNode = demo ? installed("node") : lines.includes("NODE_RUNTIME_ACTIVE");
   const todo = (Object.keys(catalog) as Tool[]).filter(
     (k) => selected.includes(k) && !installed(k),
   );
-  async function run(action: string, tools: Tool[] = []) {
+  async function run(action: string, tools: Tool[] = [], version?: string) {
+    if (!runtimeReady && action !== "remove" && tools.some((tool) => tool === "node" || tool === "cloudcli")) {
+      setRefreshAsUser(true);
+      showRefresh(true);
+      return;
+    }
     if (
       action === "install" &&
       tools.includes("cloudcli") &&
-      !installed("node") &&
+      !managedNode &&
       !tools.includes("node")
     ) {
-      if (!confirm("CloudCLI 需要 Node.js。是否先安装 Node.js LTS 和 npm？"))
+      if (!confirm("是否先在当前账号目录安装专用 Node.js 26.x LTS，再安装 CloudCLI？"))
         return;
       tools = ["node", ...tools];
+    }
+    if ((action === "migrate" || action === "update") && tools.includes("cloudcli") && !managedNode) {
+      error("请先安装专用 Node.js 或选择版本，然后再迁移或更新 CloudCLI。");
+      return;
     }
     if (
       ["restart", "stop", "remove"].includes(action) &&
@@ -931,7 +954,7 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
         setWebUrl("");
       }
       const v = await request(
-        tools.length ? "job " + action + " " + tools.join(" ") : action,
+        tools.length ? "job " + action + " " + tools.join(" ") + (version ? " " + version : "") : action,
       );
       if (action === "env-check" || action === "env-repair") {
         setReport(v);
@@ -1058,8 +1081,10 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
           name={site.label}
           existing={site}
           refreshManager
+          refreshAsUser={refreshAsUser}
           close={() => {
             showRefresh(false);
+            setRefreshAsUser(false);
             void detect();
           }}
         />
@@ -1124,6 +1149,41 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
           <Box />
           软件目录
         </h2>
+        {(!runtimeReady || runtimeRepair) && text && (
+          <p className="warning">
+            {runtimeRepair
+              ? "此服务器缺少 libatomic.so.1。用普通账号更新管理脚本后，重试安装 Node.js。"
+              : "更新此服务器的管理脚本后，即可使用专用 Node.js 和版本选择。"}
+            <button disabled={lock} onClick={() => {
+              setRefreshAsUser(true);
+              showRefresh(true);
+            }}>用普通账号更新管理脚本</button>
+          </p>
+        )}
+        {nodeVersionOpen && (
+          <div className="overlay">
+            <section role="dialog" aria-modal="true" aria-label="指定 Node.js 版本">
+              <h2>指定 Node.js 版本</h2>
+              <p>输入 Node.js 官网发布的完整版本号。已安装的 CloudCLI 会在新运行时验证通过后切换。</p>
+              <form onSubmit={(event) => {
+                event.preventDefault();
+                const version = nodeVersion.trim().replace(/^v/, "");
+                if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(version)) return;
+                setNodeVersionOpen(false);
+                void run("select", ["node"], "v" + version);
+              }}>
+                <label>版本号
+                  <input autoFocus value={nodeVersion} placeholder="26.15.1"
+                    onChange={(event) => setNodeVersion(event.target.value)} />
+                </label>
+                <div className="actions">
+                  <button type="button" onClick={() => setNodeVersionOpen(false)}>取消</button>
+                  <button className="primary" type="submit" disabled={lock || !/^v?\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(nodeVersion.trim())}>安装并切换</button>
+                </div>
+              </form>
+            </section>
+          </div>
+        )}
         <div className="actions">
           <button
             disabled={detecting || loading || hasActiveTask}
@@ -1351,19 +1411,21 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
                         k === "node" &&
                         installed("cloudcli"))
                     }
-                    onClick={() => run(failedAction, [k])}
+                    onClick={() => failedAction === "select" ? setNodeVersionOpen(true) : run(failedAction, [k])}
                   >
                     失败 · 重试
                   </button>
                 )}
                 {manageable && (
                   <>
-                    <button
-                      disabled={lock || !softwareJobsReady}
-                      onClick={() => run("update", [k])}
-                    >
-                      更新
-                    </button>
+                    {(k !== "node" || managedNode) && (k !== "cloudcli" || managedCloud) && (
+                      <button
+                        disabled={lock || !softwareJobsReady}
+                        onClick={() => run("update", [k])}
+                      >
+                        {k === "node" ? "升级 Node.js" : k === "cloudcli" ? "升级 CloudCLI" : "更新"}
+                      </button>
+                    )}
                     <button
                       disabled={
                         lock ||
@@ -1379,6 +1441,19 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
               </div>
               {source === "existing" && softwareJobsReady && (
                 <p>此版本由外部安装方式管理，请使用原安装方式更新或卸载。</p>
+              )}
+              {k === "node" && runtimeReady && !demo && (
+                <div className="actions">
+                  {!managedNode && has && (
+                    <button disabled={lock} onClick={() => run("update", ["node"])}>
+                      安装专用 Node.js 26.x LTS
+                    </button>
+                  )}
+                  <button disabled={lock} onClick={() => setNodeVersionOpen(true)}>
+                    指定 Node.js 版本
+                  </button>
+                  {managedNode && <small>当前账号的专用运行时</small>}
+                </div>
               )}
               {k === "node" && installed("cloudcli") && (
                 <p>CloudCLI 依赖 Node.js，暂不能卸载。</p>
@@ -1410,6 +1485,12 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
               )}
               {k === "cloudcli" && has && (
                 <>
+                  {runtimeReady && manageable && !managedCloud && (
+                    <button disabled={lock || !managedNode || web}
+                      onClick={() => run("migrate", ["cloudcli"])}>
+                      切换到专用 Node.js
+                    </button>
+                  )}
                   {!demo && !lines.includes("WEB_V2") && (
                     <div className="warning">
                       旧版管理脚本使用了 CloudCLI

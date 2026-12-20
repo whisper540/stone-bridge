@@ -10,10 +10,21 @@ base="$HOME/.local/share/$brand"
 other=office-bridge
 if [[ "$brand" == office-bridge ]]; then other=stone-bridge; fi
 fallback="$HOME/.local/share/$other"
+runtime="$HOME/.local/share/stone-bridge/runtime"
+active="$runtime/active"
+selected_node="$active/node"
+selected_cloud="$active/cloudcli"
+cloud_package=lib/node_modules/@cloudcli-ai/cloudcli
+cloud_server=$cloud_package/dist-server/server/index.js
 mkdir -p "$base"
 cd "$base"
 incoming_path=$PATH
-export PATH="$HOME/.local/bin:$base/node/bin:$base/bin:$fallback/node/bin:$fallback/bin:$PATH"
+manager_path(){
+  export PATH="$selected_node/bin:$selected_cloud/bin:$HOME/.local/bin:$base/node/bin:$base/bin:$fallback/node/bin:$fallback/bin:$incoming_path"
+  hash -r
+}
+manager_path
+legacy_path="$HOME/.local/bin:$base/node/bin:$base/bin:$fallback/node/bin:$fallback/bin:$incoming_path"
 export GH_PROMPT_DISABLED=1
 export NO_COLOR=1
 
@@ -35,7 +46,7 @@ begin=b"# >>> stone-bridge PATH >>>\n"
 end=b"# <<< stone-bridge PATH <<<\n"
 lines=[]
 other="office-bridge" if brand=="stone-bridge" else "stone-bridge"
-for folder in [f".local/share/{other}/bin",f".local/share/{other}/node/bin",f".local/share/{brand}/bin",f".local/share/{brand}/node/bin",".local/bin"]:
+for folder in [f".local/share/{other}/bin",f".local/share/{other}/node/bin",f".local/share/{brand}/bin",f".local/share/{brand}/node/bin",".local/bin",".local/share/stone-bridge/runtime/active/cloudcli/bin",".local/share/stone-bridge/runtime/active/node/bin"]:
     path="$HOME/"+folder
     lines.append('case ":$PATH:" in *":'+path+':"*) ;; *) if [ -d "'+path+'" ]; then export PATH="'+path+':$PATH"; fi ;; esac\n')
 block=begin+"".join(lines).encode()+end
@@ -176,7 +187,12 @@ start(){
     pidfile="$base/web.pid"
     command -v cloudcli >/dev/null || { echo '请先安装 CloudCLI' >&2; exit 1; }
     [ -z "$(ss -H -ltn 'sport = :3001')" ] || { echo '3001 已占用' >&2; exit 1; }
-    HOST=127.0.0.1 SERVER_PORT=3001 nohup cloudcli start --port 3001 </dev/null >web.log 2>&1 &
+    if [[ -f "$selected_cloud/$cloud_server" ]]; then
+      [[ -x "$selected_node/bin/node" ]] || { echo '请先安装专用 Node.js' >&2; return 1; }
+      NODE_ENV=production HOST=127.0.0.1 SERVER_PORT=3001 nohup "$selected_node/bin/node" "$selected_cloud/$cloud_server" 8>&- </dev/null >web.log 2>&1 &
+    else
+      PATH="$legacy_path" HOST=127.0.0.1 SERVER_PORT=3001 nohup cloudcli start --port 3001 8>&- </dev/null >web.log 2>&1 &
+    fi
     echo $! > "$pidfile"
   fi
   for i in {1..120}; do
@@ -226,6 +242,10 @@ status(){
     printf 'FALKON_VERSION|%s\n' "${falkon#*|}"
   fi
   echo SOFTWARE_JOBS_V2
+  echo NODE_RUNTIME_V1
+  echo NODE_LIBATOMIC_V1
+  if [[ -x "$selected_node/bin/node" ]]; then echo NODE_RUNTIME_ACTIVE; fi
+  if [[ -f "$selected_cloud/$cloud_server" ]]; then echo CLOUD_RUNTIME_ACTIVE; fi
   echo SOFTWARE_PATHS_V2
   echo ENV_V1
   echo WEB_V2
@@ -239,10 +259,14 @@ status(){
     source=missing
     login=unknown
     if [ -n "$location" ]; then
-      version=$(timeout 5 "$tool" --version 2>/dev/null | head -1 | cut -c1-90 || true)
+      if [[ "$tool" == cloudcli && "$location" == "$selected_cloud/bin/cloudcli" ]]; then
+        version=$(cloud_version "$selected_cloud" 2>/dev/null || true)
+      else
+        version=$(timeout 5 "$tool" --version 2>/dev/null | head -1 | cut -c1-90 || true)
+      fi
       source=existing
       case "$(install_location "$tool" "$location")" in
-        "$base"|native) source=managed;;
+        "$base"|native|runtime) source=managed;;
         "$fallback") source=legacy;;
       esac
       case "$tool" in
@@ -263,6 +287,7 @@ task_status(){
   fi
   if running; then echo WEB_ON; fi
   if ! flock -n lock true; then echo BUSY; fi
+  if [[ -f "$runtime/lock" ]] && ! flock -n "$runtime/lock" true; then echo BUSY; fi
   if [ -f task.log ]; then
     awk '/^ACTION (install|update|remove)$/ {action=$2}
       /^BEGIN / {delete failure[$2]}
@@ -274,6 +299,11 @@ task_status(){
 }
 install_location(){
   local tool=$1 path=$2 root relative="bin/$1" target
+  if [[ "$tool" == node && "$path" == "$selected_node/bin/node" ]] ||
+     [[ "$tool" == cloudcli && "$path" == "$selected_cloud/bin/cloudcli" ]]; then
+    echo runtime
+    return
+  fi
   if [[ "$tool" == node ]]; then relative=node/bin/node; fi
   for root in "$base" "$fallback"; do
     if [[ "$path" == "$root/$relative" ]]; then
@@ -315,22 +345,207 @@ repair_claude(){
   done
   echo 'Claude 原生安装、启动器和 doctor 检查正常'
 }
+
+valid_node_version(){ [[ "$1" =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; }
+
+node_npm(){
+  local distro=$1
+  shift
+  PATH="$distro/bin:$PATH" "$distro/bin/node" "$distro/lib/node_modules/npm/bin/npm-cli.js" "$@"
+}
+
+install_private_libatomic(){
+  local distro=$1 stage=$2 arch=$3 deb_arch tuple package library pkgroot private
+  case "$arch" in
+    x64) deb_arch=amd64; tuple=x86_64-linux-gnu;;
+    arm64) deb_arch=arm64; tuple=aarch64-linux-gnu;;
+    *) return 1;;
+  esac
+  command -v apt-get >/dev/null && command -v dpkg-deb >/dev/null || {
+    echo '缺少 apt-get 或 dpkg-deb，无法为当前账号补齐 libatomic.so.1' >&2
+    return 1
+  }
+  pkgroot="$stage/libatomic-package"
+  mkdir -p "$pkgroot"
+  echo '检测到缺少 libatomic.so.1，正在从服务器配置的 APT 软件源下载用户级运行库'
+  if ! (cd "$pkgroot" && apt-get -o Acquire::AllowInsecureRepositories=false \
+    -o APT::Get::AllowUnauthenticated=false download "libatomic1:$deb_arch"); then
+    echo 'APT 未能下载 libatomic1，请检查服务器的软件源和索引，或联系管理员补齐系统依赖' >&2
+    return 1
+  fi
+  local packages=("$pkgroot"/libatomic1_*.deb)
+  (( ${#packages[@]} == 1 )) && [[ -f "${packages[0]}" ]] || return 1
+  package=${packages[0]}
+  [[ "$(dpkg-deb -f "$package" Package)" == libatomic1 &&
+     "$(dpkg-deb -f "$package" Architecture)" == "$deb_arch" ]] || {
+    echo '下载的 libatomic1 软件包与服务器架构不符' >&2
+    return 1
+  }
+  dpkg-deb -x "$package" "$pkgroot/extracted"
+  library=$(readlink -f -- "$pkgroot/extracted/usr/lib/$tuple/libatomic.so.1" || true)
+  if [[ ! -f "$library" ]]; then
+    library=$(readlink -f -- "$pkgroot/extracted/lib/$tuple/libatomic.so.1" || true)
+  fi
+  [[ "$library" == "$(realpath -- "$pkgroot/extracted")/"* && -f "$library" ]] || {
+    echo 'libatomic1 软件包中缺少预期的 libatomic.so.1' >&2
+    return 1
+  }
+  private="$distro/lib/stone-bridge"
+  mkdir -p "$private"
+  cp -- "$library" "$private/libatomic.so.1"
+  mv -- "$distro/bin/node" "$distro/bin/node.real"
+  cat > "$distro/bin/node" <<'NODE'
+#!/bin/sh
+set -e
+bin_dir=$(dirname -- "$(readlink -f -- "$0")")
+export LD_LIBRARY_PATH="$bin_dir/../lib/stone-bridge${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$bin_dir/node.real" "$@"
+NODE
+  chmod 700 "$distro/bin/node"
+}
+
+download_node(){
+  local version=$1 arch=$2 stage=$3 destination=$4 archive expected url distro=$4 result
+  archive="node-$version-linux-$arch.tar.xz"
+  url="https://nodejs.org/dist/$version"
+  if [[ ! -d "$destination" ]]; then
+    echo "下载 Node.js $version · $arch"
+    curl --proto '=https' -fsSL --retry 2 "$url/SHASUMS256.txt" -o "$stage/checksums"
+    expected=$(awk -v file="$archive" '$2==file {print $1}' "$stage/checksums")
+    [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || { echo '官方清单没有此版本的下载校验值' >&2; return 1; }
+    curl --proto '=https' -fSL --retry 2 "$url/$archive" -o "$stage/$archive"
+    (cd "$stage" && printf '%s  %s\n' "$expected" "$archive" | sha256sum -c -)
+    tar -xJf "$stage/$archive" --no-same-owner -C "$stage"
+    distro="$stage/${archive%.tar.xz}"
+  fi
+  if ! result=$("$distro/bin/node" --version 2>&1) && [[ "$result" == *libatomic.so.1* && "$distro" != "$destination" ]]; then
+    install_private_libatomic "$distro" "$stage" "$arch" || return 1
+    result=$("$distro/bin/node" --version 2>&1) || true
+  fi
+  if [[ "$result" != "$version" ]]; then
+    printf '%s\n' "$result" >&2
+    echo 'Node.js 运行失败或版本不符，请检查 VPS 系统库（如 libatomic1）' >&2
+    return 1
+  fi
+  node_npm "$distro" --version
+  if [[ "$distro" != "$destination" ]]; then mv -T -- "$distro" "$destination"; fi
+}
+
+cloud_version(){
+  python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert p["name"]=="@cloudcli-ai/cloudcli"; print(p["version"])' "$1/$cloud_package/package.json"
+}
+
+stage_cloudcli(){
+  local distro=$1 stage=$2 version=$3 testroot="$2/.startup-check" testport pid attempt
+  echo "使用 $distro/bin/node 安装 CloudCLI $version"
+  npm_config_allow_scripts='@cloudcli-ai/cloudcli,bcrypt,better-sqlite3,node-pty' \
+    node_npm "$distro" install -g --prefix "$stage" --engine-strict --no-audit --no-fund "@cloudcli-ai/cloudcli@$version"
+  test -f "$stage/$cloud_server"
+  echo "CloudCLI $(cloud_version "$stage") · 验证启动"
+  mkdir -p "$testroot/home"
+  testport=$("$distro/bin/node" -e 'const server=require("net").createServer();server.listen(0,"127.0.0.1",()=>{console.log(server.address().port);server.close()})')
+  (
+    cd "$testroot"
+    PATH="$distro/bin:$PATH" NODE_ENV=production HOME="$testroot/home" HOST=127.0.0.1 SERVER_PORT="$testport" DATABASE_PATH="$testroot/auth.db" \
+      "$distro/bin/node" "$stage/$cloud_server" >startup.log 2>&1 &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+    for attempt in {1..25}; do
+      if ! kill -0 "$pid" 2>/dev/null; then break; fi
+      if curl -fsS --max-time 1 "http://127.0.0.1:$testport/api/auth/status" 2>/dev/null |
+        python3 -c 'import json,sys; sys.exit(not isinstance(json.load(sys.stdin).get("needsSetup"), bool))' 2>/dev/null; then
+        exit 0
+      fi
+      sleep .5
+    done
+    tail -40 startup.log
+    echo 'CloudCLI 启动验证失败，保留此前选中的版本' >&2
+    exit 1
+  )
+  rm -rf -- "$testroot"
+}
+
+publish_runtime(){
+  local stage=$1 node=$2 cloud=$3 selection
+  if [[ -e "$active" && ! -L "$active" ]]; then echo '运行时选择路径不是链接，未修改' >&2; return 1; fi
+  selection=$(mktemp -d "$runtime/selections/local.XXXXXXXX")
+  if [[ -n "$node" ]]; then ln -s -- "$node" "$selection/node"; fi
+  if [[ -n "$cloud" ]]; then ln -s -- "$cloud" "$selection/cloudcli"; fi
+  ln -s -- "$selection" "$stage/selection"
+  mv -Tf -- "$stage/selection" "$active"
+}
+
+runtime_job() (
+  local action=$1 tool=$2 requested=${3:-} stage distro='' cloud='' version arch choice install_root
+  mkdir -p "$runtime/nodes" "$runtime/cloudcli" "$runtime/selections"
+  stage=$(mktemp -d "$runtime/.work.XXXXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  if [[ -x "$selected_node/bin/node" ]]; then distro=$(readlink -f -- "$selected_node"); fi
+  if [[ -f "$selected_cloud/$cloud_server" ]]; then cloud=$(readlink -f -- "$selected_cloud"); fi
+  if running && [[ "$tool" == cloudcli || -n "$cloud" ]]; then
+    echo '请先在管理页面停止 CloudCLI，再切换 Node.js 或更新软件' >&2
+    return 1
+  fi
+  if [[ "$tool" == node ]]; then
+    if [[ "$action" == remove ]]; then
+      if command -v cloudcli >/dev/null; then echo 'CloudCLI 仍需要 Node.js'; return 1; fi
+      publish_runtime "$stage" '' ''
+      return
+    fi
+    case $(uname -m) in x86_64) arch=x64;; aarch64) arch=arm64;; *) echo '暂不支持该 CPU'; return 1;; esac
+    if [[ "$action" == select ]]; then
+      valid_node_version "$requested" || { echo '请输入完整 Node.js 版本号'; return 1; }
+      version=$requested
+    else
+      choice=26
+      if [[ -n "$distro" ]]; then
+        choice=$("$distro/bin/node" -p 'process.versions.node.split(".")[0]')
+      fi
+      version=$(curl --proto '=https' -fsSL --retry 2 https://nodejs.org/dist/index.json | python3 -c '
+import json, sys
+major = sys.argv[1]
+versions = [entry for entry in json.load(sys.stdin) if entry["version"].startswith("v" + major + ".")]
+print(next(entry["version"] for entry in versions if major != "26" or entry.get("lts")))' "$choice")
+      valid_node_version "$version" || { echo '未找到可用的官方 Node.js 版本'; return 1; }
+    fi
+    choice="$runtime/nodes/node-$version-linux-$arch"
+    if [[ "$choice" == "$distro" ]]; then echo "已使用 Node.js $version"; return; fi
+    download_node "$version" "$arch" "$stage" "$choice"
+    distro=$choice
+    if [[ -n "$cloud" ]]; then version=$(cloud_version "$cloud"); else version=''; fi
+  else
+    if [[ "$action" == remove ]]; then
+      publish_runtime "$stage" "$distro" ''
+      return
+    fi
+    [[ -n "$distro" ]] || { echo '请先安装或选择专用 Node.js'; return 1; }
+    version=latest
+    if [[ "$action" == migrate ]]; then
+      install_root=$(install_location cloudcli "$(type -P cloudcli || true)")
+      [[ "$install_root" == "$base" || "$install_root" == "$fallback" ]] || { echo '未找到可迁移的旧目录 CloudCLI'; return 1; }
+      version=$(cloud_version "$install_root")
+    fi
+  fi
+  if [[ -n "$version" ]]; then
+    [[ "$version" == latest || "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'CloudCLI 版本不受支持'; return 1; }
+    stage_cloudcli "$distro" "$stage/cloudcli" "$version"
+    cloud=$(mktemp -d "$runtime/cloudcli/install.XXXXXXXX")
+    mv -T -- "$stage/cloudcli" "$cloud"
+  fi
+  publish_runtime "$stage" "$distro" "$cloud"
+  manager_path
+  configure_paths
+  echo "运行时已启用：$("$selected_node/bin/node" --version)"
+  if [[ -n "$cloud" ]]; then echo "CloudCLI $(cloud_version "$cloud")"; fi
+  check_environment "$tool"
+  cat /proc/sys/kernel/random/uuid > "$base/env-run"
+)
+
 install_tool(){
   local tool=$1 arch version file url
   case $(uname -m) in x86_64) arch=x64;; aarch64) arch=arm64;; *) echo '暂不支持该 CPU'; return 1;; esac
   mkdir -p bin
   case "$tool" in
-    node)
-
-      # Select the latest LTS release using the official distribution index.
-      version=$(curl -fsSL https://nodejs.org/dist/index.json | python3 -c 'import json,sys;print(next(v["version"] for v in json.load(sys.stdin) if v["lts"]))')
-      url=https://nodejs.org/dist/$version
-      file=node-$version-linux-$arch.tar.xz
-      curl -fsSL "$url/$file" -o "$file"
-      curl -fsSL "$url/SHASUMS256.txt" | grep -F "  $file" | sha256sum -c -
-      tar xf "$file"
-      ln -sfn "$base/${file%.tar.xz}" node
-      rm "$file";;
     gh)
       [ "$arch" != x64 ] || arch=amd64
       version=$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))')
@@ -340,11 +555,7 @@ install_tool(){
       curl -fsSL "$url/gh_${version}_checksums.txt" | grep -F "  $file" | sha256sum -c -
       tar xf "$file" --strip-components=1 "${file%.tar.gz}/bin/gh"
       rm "$file";;
-    claude)
-      repair_claude;;
-    cloudcli)
-      command -v node >/dev/null && command -v npm >/dev/null || { echo "缺少 Node.js 或 npm"; return 1; }
-      npm install -g --prefix "$base" @cloudcli-ai/cloudcli@latest;;
+    claude) repair_claude;;
   esac
   hash -r
   "$tool" --version
@@ -376,9 +587,14 @@ remove_tool(){
   esac
 }
 software_job(){
-  local action=$1 tool=$2 path root
+  local action=$1 tool=$2 requested=${3:-} path root
   path=$(type -P "$tool" || true)
   root=$(install_location "$tool" "$path")
+  if [[ "$tool" == node && "$action" != remove || "$root" == runtime ||
+        "$tool" == cloudcli && "$action" != remove && ( "$root" == "$base" || "$root" == "$fallback" || -z "$path" ) ]]; then
+    runtime_job "$action" "$tool" "$requested"
+    return
+  fi
   if [[ "$action" == install ]]; then
     if [[ -n "$path" ]]; then echo "已有版本 $path，请使用更新"; return 1; fi
   else
@@ -418,6 +634,11 @@ bridge_session(){
   rm -f -- "$output"
   trap - EXIT
 }
+lock_runtime(){
+  mkdir -p "$runtime"
+  exec 8>"$runtime/lock"
+  flock -n 8 || { echo '当前账号正在处理 Node.js 或 CloudCLI，请稍后重试' >&2; return 1; }
+}
 save_alias() (
   local name=$1 dest temp
   [[ "$name" =~ ^[a-z0-9_][a-z0-9_-]{0,31}$ ]] || { echo '无效自定义名称' >&2; exit 2; }
@@ -456,9 +677,9 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
     repair_claude
     configure_paths
     check_environment claude;;
-  start) start;;
-  stop) stop;;
-  restart) stop; start;;
+  start) lock_runtime; start;;
+  stop) lock_runtime; stop;;
+  restart) lock_runtime; stop; start;;
   revoke)
     sed -i "/ $brand-$id$/d" "$HOME/.ssh/authorized_keys"
     for alias_record in "$dir/custom-aliases/"*; do
@@ -488,23 +709,40 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
     rmdir "$dir" || true;;
   job\ *)
     read -ra args <<< "$SSH_ORIGINAL_COMMAND"
-    [[ ${args[1]} =~ ^(install|update|remove)$ ]] && (( ${#args[@]} >= 3 )) || exit 2
-    for t in "${args[@]:2}"; do [[ $t =~ ^(gh|node|claude|cloudcli)$ ]] || exit 2; done
+    requested=''
+    case "${args[1]:-}" in
+      install|update|remove)
+        (( ${#args[@]} >= 3 )) || exit 2
+        for t in "${args[@]:2}"; do [[ $t =~ ^(gh|node|claude|cloudcli)$ ]] || exit 2; done
+        tools=("${args[@]:2}");;
+      select)
+        [[ ${#args[@]} == 4 && ${args[2]} == node ]] && valid_node_version "${args[3]}" || exit 2
+        tools=(node); requested=${args[3]};;
+      migrate)
+        [[ ${#args[@]} == 3 && ${args[2]} == cloudcli ]] || exit 2
+        tools=(cloudcli);;
+      *) exit 2;;
+    esac
     exec 9>lock
     flock -n 9 || { echo '已有任务执行中' >&2; exit 1; }
+    for t in "${tools[@]}"; do
+      if [[ "$t" == node || "$t" == cloudcli ]]; then lock_runtime; break; fi
+    done
     mkdir -p software-logs
     job_log=$(mktemp "software-logs/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.log")
     ln -f -- "$job_log" task.log
     printf '提交时间 %s\n日志 %s/%s\n' "$(date -Is)" "$base" "$job_log" >> "$job_log"
     trap '' HUP
     (
-      for t in "${args[@]:2}"; do
+      for t in "${tools[@]}"; do
         echo "ACTION ${args[1]}"
         echo "BEGIN $t"
+        if [[ -n "$requested" ]]; then echo "指定版本 $requested"; fi
         set +e
-        ( set -e; software_job "${args[1]}" "$t" )
+        ( set -e; software_job "${args[1]}" "$t" "$requested" )
         result=$?
         set -e
+        manager_path
         if [ "$result" = 0 ]; then echo "OK $t"; else echo "FAILED $t"; echo "退出状态 $result"; fi
         printf '完成时间 %s\n' "$(date -Is)"
       done

@@ -45,7 +45,7 @@ Host $1
   ConnectTimeout 7
   ClearAllForwardings yes
 EOF
-printf '%s' "$6" | base64 -d > manager.new
+printf '%s' "$6" | base64 -d | gzip -dc > manager.new
 chmod 700 manager.new
 mv manager.new manager
 auth="$HOME/.ssh/authorized_keys"

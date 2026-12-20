@@ -12,8 +12,9 @@ mkdir -p "$old"
 echo 'ssh-ed25519 fixture' > "$old/device.pub"
 printf 'Host %s\n HostName 127.0.0.1\n HostKeyAlias %s\n Port 2222\n IdentityFile ~/.ssh/office-bridge/%s/device\n' "$id" "$id" "$id" > "$old/config"
 sed -n "/<<'ACCOUNT'/,/^ACCOUNT$/p" src-tauri/src/upgrade.sh | sed '1d;$d' > "$HOME/check.sh"
+manager=$(gzip -c src-tauri/src/manager.sh | base64 -w0)
 for round in 1 2; do
- bash "$HOME/check.sh" "$id" "$name" "$(base64 < src-tauri/src/manager.sh | tr -d '\n')" 'ssh-ed25519 fixture'
+ bash "$HOME/check.sh" "$id" "$name" "$manager" 'ssh-ed25519 fixture'
 done
 grep -Fxq "Host $id" "$old/config"
 grep -Fxq "Host $name" "$new/config"

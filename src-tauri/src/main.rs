@@ -3,6 +3,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
     Engine,
 };
+use flate2::{write::GzEncoder, Compression};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -161,6 +162,15 @@ fn checked(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
         && !s.starts_with('-')
 }
+fn valid_node_release(value: &str) -> bool {
+    value.strip_prefix('v').is_some_and(|version| {
+        let parts: Vec<_> = version.split('.').collect();
+        parts.len() == 3
+            && parts.iter().all(|part| {
+                (1..=3).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    })
+}
 fn validate(s: &Site) -> Res<()> {
     if !checked(&s.id)
         || !checked(&s.user)
@@ -283,11 +293,13 @@ impl Core {
         if pin != s.pin {
             return Err("SSH 主机指纹不匹配，请重新核验".into());
         }
+        let direct_refresh = mode == "refresh-user";
+        let login = if direct_refresh { &s.user } else { &s.admin };
         if input.identity.is_empty() {
-            session.userauth_password(&s.admin, &input.password)?
+            session.userauth_password(login, &input.password)?
         } else {
             session.userauth_pubkey_file(
-                &s.admin,
+                login,
                 None,
                 Path::new(&input.identity),
                 Some(&input.password),
@@ -303,14 +315,16 @@ impl Core {
             )?;
             return Ok(json!({"changed":true}));
         }
-        let sudo = if s.admin == "root" {
+        let sudo = if direct_refresh || s.admin == "root" {
             ""
         } else if input.identity.is_empty() {
             "sudo -S -p '' "
         } else {
             "sudo -n "
         };
-        let manager = STANDARD.encode(include_str!("manager.sh").replace('\r', ""));
+        let mut compressed_manager = GzEncoder::new(Vec::new(), Compression::default());
+        compressed_manager.write_all(include_str!("manager.sh").replace('\r', "").as_bytes())?;
+        let manager = STANDARD.encode(compressed_manager.finish()?);
         if matches!(mode, "rdp_install" | "falkon_package") {
             let (body, expected, task) = if mode == "rdp_install" {
                 (include_str!("rdp.sh"), "RDP_STARTED", "桌面安装")
@@ -346,7 +360,7 @@ impl Core {
             }
             return Ok(json!(format!("已提交{task}，请查看软件目录中的进度。")));
         }
-        if mode == "upgrade" || mode == "refresh" {
+        if matches!(mode, "upgrade" | "refresh" | "refresh-user") {
             if (mode == "upgrade" && !s.alias.is_empty()) || s.revoked {
                 return Err("该连接无需升级".into());
             }
@@ -360,7 +374,7 @@ impl Core {
             if !checked(&alias) {
                 return Err("无效别名".into());
             }
-            let (body, arg1, arg2, expected) = if mode == "refresh" {
+            let (body, arg1, arg2, expected) = if mode != "upgrade" {
                 (
                     include_str!("refresh.sh"),
                     brand,
@@ -377,7 +391,8 @@ impl Core {
             };
             let script = STANDARD.encode(body.replace('\r', ""));
             let mut ch = command_channel(&session)?;
-            ch.exec(&format!("{sudo}bash -c 'echo {script} | base64 -d | bash -s -- \"$@\"' bridge {} {} {} {} {}",s.user,arg1,arg2,manager,shell(&pubkey(&s.public)?)))?;
+            let refresh_flag = if direct_refresh { "--current-user " } else { "" };
+            ch.exec(&format!("{sudo}bash -c 'echo {script} | base64 -d | bash -s -- \"$@\"' bridge {refresh_flag}{} {} {} {} {}",s.user,arg1,arg2,manager,shell(&pubkey(&s.public)?)))?;
             if !sudo.is_empty() && input.identity.is_empty() {
                 writeln!(ch, "{}", input.password)?;
             }
@@ -386,7 +401,7 @@ impl Core {
             if status != 0 || !out.lines().any(|v| v == expected) {
                 return Err(format!("升级失败，保留原命令 {out}").into());
             }
-            if mode == "refresh" {
+            if mode != "upgrade" {
                 return Ok(json!("管理脚本已更新"));
             }
             s.alias = alias;
@@ -794,9 +809,9 @@ impl Core {
             return Err("已撤销，请完成云端清理".into());
         }
         match op {
-            "upgrade" | "refresh" | "set_password" | "rdp_install" | "falkon_package" => {
+            "upgrade" | "refresh" | "refresh-user" | "set_password" | "rdp_install" | "falkon_package" => {
                 let result = self.prepare(Input { site: s, ..input }, op);
-                if result.is_ok() && op == "refresh" {
+                if result.is_ok() && matches!(op, "refresh" | "refresh-user") {
                     l.awaiting_probe_update = false;
                     l.retry = None;
                 }
@@ -899,6 +914,8 @@ impl Core {
                     && args[2..]
                         .iter()
                         .all(|v| matches!(*v, "gh" | "node" | "claude" | "cloudcli")))
+                    && !matches!(args.as_slice(), ["job", "select", "node", version] if valid_node_release(version))
+                    && args.as_slice() != ["job", "migrate", "cloudcli"]
                 {
                     return Err("不支持的操作".into());
                 }

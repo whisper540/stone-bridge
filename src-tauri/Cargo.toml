@@ -1,6 +1,6 @@
 [package]
 name="stone-bridge"
-version="0.1.16"
+version="0.1.17"
 edition="2021"
 [build-dependencies]
 tauri-build= { version = "2", features = [] }
@@ -16,6 +16,7 @@ keyring= {version="3",features= ["windows-native", "apple-native"] }
 uuid= {version="1",features= ["v4"] }
 sha2="0.10"
 base64="0.22"
+flate2="1"
 ssh2="0.9"
 [profile.dev]
 debug=0
