@@ -27,6 +27,8 @@ mod account;
 mod aliases;
 mod tray;
 mod updates;
+#[cfg(windows)]
+mod portable;
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 static EXITING: AtomicBool = AtomicBool::new(false);
 const PROBE_UPDATE_REQUIRED: &str =
@@ -1064,6 +1066,10 @@ async fn office(
 #[cfg(windows)]
 mod privilege;
 fn main() {
+    #[cfg(windows)]
+    if portable::run_helper() {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
@@ -1176,6 +1182,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("stone-bridge")
         .run(|app, event| {
+            #[cfg(windows)]
+            if let tauri::RunEvent::Ready = event {
+                portable::app_ready(&app.package_info().version.to_string());
+            }
             if let tauri::RunEvent::Exit = event {
                 EXITING.store(true, Ordering::Relaxed);
                 stop_connections(app);

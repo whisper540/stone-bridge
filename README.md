@@ -4,13 +4,15 @@ B 通过两条出站 SSH 连接分别与 Ubuntu C、D 配对。随包携带 ssh�
 
 ## 安装包下载
 
-正式版本提供 Windows x64 的 `.exe` 安装包和 Apple 芯片 Mac 的 `.dmg` 安装包。 [GitHub Releases](https://github.com/whisper540/stone-bridge/releases)
+正式版本提供 Windows x64 的 `.exe` 安装包和免安装 `.zip`，以及 Apple 芯片 Mac 的 `.dmg` 安装包。 [GitHub Releases](https://github.com/whisper540/stone-bridge/releases)
 
 在 Actions 的 **Build installers** 页面点击 **Run workflow** 可以为指定分支手动打包。构建成功后，在该次运行的 **Artifacts** 下载两个平台的安装包。推送与项目版本一致的 `v<版本>` 标签后，两个平台均构建通过才会发布到 Releases。 [打包工作流](https://github.com/whisper540/stone-bridge/actions/workflows/installers.yml)
 
-从 v0.1.20 起，stone-bridge 每次启动检查一次更新。发现新版后点击「立即升级」即可下载安装。升级会重启应用并断开反向隧道，服务器配置会保留。Windows 免安装版使用同一个安装程序，首次升级后请从已安装的应用入口启动。macOS 请先把应用从 DMG 拖到「应用程序」再打开。
+从 v0.1.20 起，stone-bridge 每次启动检查一次更新。发现新版后点击「立即升级」即可下载安装。升级会重启应用并断开反向隧道，服务器配置会保留。macOS 请先把应用从 DMG 拖到「应用程序」再打开。
 
-发布工作流使用仓库 Actions 密钥 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 签署更新包。后续发版须使用与应用内公钥匹配的同一签名密钥。GitHub Release 附带的 `latest.json` 和 `.app.tar.gz` 用于应用内升级。
+Windows 免安装版从 v0.1.22 起支持原地升级。首次请解压新版 ZIP 后运行 `stone-bridge-Win64/stone-bridge.exe`。请将 `portable.marker` 和 `payload` 与程序保存在同一目录。后续升级会校验便携包签名，替换当前目录中的程序及 OpenSSH 组件。新版启动失败时恢复旧文件并重新打开旧版，服务器配置和排序沿用本机数据。
+
+发布工作流使用仓库 Actions 密钥 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 签署更新包。后续发版须使用与应用内公钥匹配的同一签名密钥。GitHub Release 的 `latest.json` 分别列出 Windows 安装版、Windows 免安装版及 macOS 的更新包。
 
 ## 试装前
 
@@ -97,4 +99,4 @@ CloudCLI 1.37.13 使用 HOST=127.0.0.1 和 --port 3001。旧版脚本传入了�
 
 ## Windows 免安装版默认交付目录
 
-Windows 免安装版默认交付目录为 `C:\Users\stone\WorkDir\test\stone-bridge\stone-bridge-Win64`。后续版本更新此目录里的 `stone-bridge.exe`、配套 `payload` 和说明，并同步生成项目根目录的 `stone-bridge-Win64.zip`。版本号目录可用于构建暂存。日常启动入口是默认目录的 `stone-bridge.exe`。
+Windows 免安装版默认交付目录为 `C:\Users\stone\WorkDir\test\stone-bridge\stone-bridge-Win64`。项目根目录的 `stone-bridge-Win64.zip` 对应本地交付包。日常启动入口是默认目录的 `stone-bridge.exe`。

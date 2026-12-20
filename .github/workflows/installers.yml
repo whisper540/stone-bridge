@@ -54,6 +54,8 @@ jobs:
           if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing NSIS installer: $file" }
           New-Item -ItemType Directory -Path artifacts | Out-Null
           Copy-Item -LiteralPath $file -Destination artifacts
+          pwsh -NoProfile -File scripts/package-portable.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and verify macOS installer
         if: runner.os == 'macOS'
         shell: bash
@@ -74,6 +76,9 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           if [[ "$RUNNER_OS" == Windows ]]; then
             update="artifacts/stone-bridge_${version}_x64-setup.exe"
+            portable="artifacts/stone-bridge_${version}_x64-portable.zip"
+            npm run tauri -- signer sign --app-version "$version" "$portable"
+            test -s "$portable.sig"
           else
             update="artifacts/stone-bridge_${version}_macos-arm64.app.tar.gz"
             # Archive the same codesigned app that passed verification for the DMG.
@@ -107,6 +112,7 @@ jobs:
           set -euo pipefail
           version=${GITHUB_REF_NAME#v}
           windows="installers/windows-x64/stone-bridge_${version}_x64-setup.exe"
+          portable="installers/windows-x64/stone-bridge_${version}_x64-portable.zip"
           macos="installers/macos-arm64/stone-bridge_${version}_macos-arm64.app.tar.gz"
           dmg="installers/macos-arm64/stone-bridge_${version}_macos-arm64.dmg"
           release_url="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$GITHUB_REF_NAME"
@@ -114,13 +120,17 @@ jobs:
           test -s "$macos"
           test -s "$dmg"
           test -s "$windows.sig"
+          test -s "$portable"
+          test -s "$portable.sig"
           test -s "$macos.sig"
           jq -n --arg version "$version" \
             --arg windows_url "$release_url/${windows##*/}" --rawfile windows_sig "$windows.sig" \
+            --arg portable_url "$release_url/${portable##*/}" --rawfile portable_sig "$portable.sig" \
             --arg macos_url "$release_url/${macos##*/}" --rawfile macos_sig "$macos.sig" \
             '{version: $version, platforms: {
               "windows-x86_64": {url: $windows_url, signature: ($windows_sig | rtrimstr("\n") | rtrimstr("\r"))},
+              "windows-x86_64-portable": {url: $portable_url, signature: ($portable_sig | rtrimstr("\n") | rtrimstr("\r"))},
               "darwin-aarch64": {url: $macos_url, signature: ($macos_sig | rtrimstr("\n") | rtrimstr("\r"))}
             }}' > latest.json
-          gh release create "$GITHUB_REF_NAME" "$windows" "$dmg" "$macos" latest.json \
+          gh release create "$GITHUB_REF_NAME" "$windows" "$portable" "$dmg" "$macos" latest.json \
             --verify-tag --generate-notes

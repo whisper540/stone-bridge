@@ -1,6 +1,6 @@
 [package]
 name="stone-bridge"
-version="0.1.21"
+version="0.1.22"
 edition="2021"
 [build-dependencies]
 tauri-build= { version = "2", features = [] }
@@ -28,3 +28,4 @@ codegen-units=64
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Threading"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }

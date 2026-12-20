@@ -6,6 +6,8 @@ type UpdateStatus = {
   current: string;
   latest: string | null;
   needsInstallation: boolean;
+  portable: boolean;
+  portableError: string | null;
 };
 
 type Progress =
@@ -68,7 +70,9 @@ export function AppUpdate() {
           <small>
             {status.needsInstallation
               ? "免安装版将打开安装程序，已有服务器配置会保留。"
-              : "升级时应用会重启，已连接的反向隧道会断开。"}
+              : status.portable
+                ? "将在当前目录升级并重启，已连接的反向隧道会断开。"
+                : "升级时应用会重启，已连接的反向隧道会断开。"}
           </small>
         )}
         {progress?.stage === "downloading" && (
@@ -76,6 +80,7 @@ export function AppUpdate() {
         )}
         {progress?.stage === "installing" && <small>正在校验并安装…</small>}
         {error && <small role="alert">{error}</small>}
+        {!error && !progress && status?.portableError && <small role="alert">{status.portableError}</small>}
       </div>
       {status?.latest ? (
         <button className="primary" disabled={!!progress} onClick={install}>
