@@ -456,7 +456,11 @@ function RenameAlias({
     </div>
   );
 }
-const browserActions = { install: "安装", update: "更新", remove: "卸载" };
+const browserActions = {
+  install: "安装 Chrome",
+  update: "更新 Chrome",
+  remove: "卸载 Chrome",
+};
 type BrowserAction = keyof typeof browserActions;
 function Pair({
   name,
@@ -505,7 +509,7 @@ function Pair({
       const input = { site: s, password, identity };
       if (browserAction) {
         close(
-          await call<string>("falkon_package", {
+          await call<string>("browser_package", {
             ...input,
             action: browserAction,
           }),
@@ -556,7 +560,7 @@ function Pair({
         <h2>
           <Server />
           {browserAction
-            ? browserActions[browserAction] + " Falkon"
+            ? browserActions[browserAction]
             : desktop
               ? "安装 Xfce 远程桌面"
               : changePassword
@@ -572,9 +576,10 @@ function Pair({
         <p>
           {browserAction ? (
             <>
-              将在 {s.label} 使用管理员 {s.admin}{" "}
-              {browserActions[browserAction]} Ubuntu 系统软件包
-              Falkon。此操作影响该服务器上的所有用户。卸载会保留个人浏览器配置。
+              {s.label} · 使用管理员 {s.admin} 处理系统软件包。
+              {browserAction === "remove"
+                ? "将卸载整台服务器上的 Chrome，保留用户浏览器数据。"
+                : "从 Google 下载并安装 Chrome 稳定版。"}
             </>
           ) : desktop ? (
             <>
@@ -722,7 +727,7 @@ function Pair({
             取消
           </button>
           <button
-            className="primary"
+            className={browserAction === "remove" ? "danger" : "primary"}
             disabled={loading || !s.label || invalid}
             onClick={next}
           >
@@ -774,7 +779,7 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
   const [claudeMessage, setClaudeMessage] = useState("");
   const [desktopDialog, showDesktop] = useState(false);
   const [browserDialog, showBrowser] = useState<BrowserAction>();
-  const [falkonSelected, chooseFalkon] = useState(false);
+  const [chromeSelected, chooseChrome] = useState(false);
   const [desktopSelected, chooseDesktop] = useState(false);
   const [checkedAt, setCheckedAt] = useState<number>();
   const [detecting, setDetecting] = useState(false);
@@ -829,12 +834,13 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
   const [head, log = ""] = text.split(/^LOG\r?$/m),
     lines = head.split(/\r?\n/),
     web = lines.includes("WEB_ON"),
+    browserRunning = lines.includes("BROWSER_RUNNING") || lines.includes("FALKON_RUNNING"),
     lock =
-      loading || detecting || followTask || lines.includes("BUSY") || !text;
+      loading || detecting || followTask || lines.includes("BUSY") || browserRunning || !text;
   const hasActiveTask =
     followTask ||
     lines.includes("BUSY") ||
-    lines.includes("FALKON_RUNNING") ||
+    browserRunning ||
     lines.some((line) => line.startsWith("RDP running "));
   const canPollTasks = lines.includes("TASK_STATUS_V1");
   useEffect(() => {
@@ -842,7 +848,7 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
     let cancelled = false;
     let timer: number;
     const activityLine =
-      /^(BUSY$|WEB_ON$|RDP(?: |_)|JOB_FAILED\||FALKON_RUNNING$|FALKON_LOG\|)/;
+      /^(BUSY$|WEB_ON$|RDP(?: |_)|JOB_FAILED\||(?:BROWSER|FALKON)_RUNNING$|(?:BROWSER|FALKON)_LOG\|)/;
     async function pollTask() {
       try {
         if (canPollTasks) {
@@ -859,7 +865,7 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
               activity
             );
           });
-          if (/^(BUSY$|RDP running |FALKON_RUNNING$)/m.test(activity)) {
+          if (/^(BUSY$|RDP running |(?:BROWSER|FALKON)_RUNNING$)/m.test(activity)) {
             setFollowTask(true);
             return;
           }
@@ -889,18 +895,18 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
   const runtimeRepair = !demo && !lines.includes("NODE_LIBATOMIC_V1") && log.includes("libatomic.so.1");
   const managedCloud = demo || lines.includes("CLOUD_RUNTIME_ACTIVE");
   const desktopReady = lines.includes("RDP_STATE ready");
-  const falkonAvailable = lines.includes("FALKON_V1");
-  const falkonVersion = lines
-    .find((line) => line.startsWith("FALKON_VERSION|"))
-    ?.slice("FALKON_VERSION|".length);
-  const falkonPending = falkonSelected && falkonAvailable && !falkonVersion;
-  const falkonLog = lines
-    .filter((line) => line.startsWith("FALKON_LOG|"))
-    .map((line) => line.slice("FALKON_LOG|".length))
+  const chromeAvailable = lines.includes("CHROME_V1");
+  const chromeVersion = lines
+    .find((line) => line.startsWith("CHROME_VERSION|"))
+    ?.slice("CHROME_VERSION|".length);
+  const chromePending = chromeSelected && chromeAvailable && !chromeVersion;
+  const browserLog = lines
+    .filter((line) => /^(?:BROWSER|FALKON)_LOG\|/.test(line))
+    .map((line) => line.slice(line.indexOf("|") + 1))
     .join("\n");
   const taskLog = [
     log.trim(),
-    falkonLog.trim() ? "Falkon\n" + falkonLog.trim() : "",
+    browserLog.trim() ? "浏览器任务\n" + browserLog.trim() : "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -1001,19 +1007,19 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
           disabled={
             lock ||
             (!desktopPending &&
-              !falkonPending &&
+              !chromePending &&
               (!softwareJobsReady || !todo.length))
           }
           onClick={() =>
             desktopPending
               ? showDesktop(true)
-              : falkonPending
+              : chromePending
                 ? showBrowser("install")
                 : run("install", todo)
           }
         >
           安装所选 (
-          {todo.length + Number(desktopPending) + Number(falkonPending)})
+          {todo.length + Number(desktopPending) + Number(chromePending)})
         </button>
       </header>
       {err && <div className="warning">{err}</div>}
@@ -1043,7 +1049,7 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
           close={(message) => {
             showBrowser(undefined);
             if (message) {
-              chooseFalkon(false);
+              chooseChrome(false);
               setNotice(message);
               setFollowTask(true);
             }
@@ -1228,7 +1234,7 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
                   desktopReady ||
                   !!desktopProgress ||
                   !!selected.length ||
-                  falkonPending
+                  chromePending
                 }
                 onChange={(e) => chooseDesktop(e.target.checked)}
               />
@@ -1307,48 +1313,51 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
             <div className="flex items-center gap-3">
               <input
                 type="checkbox"
-                aria-label="选择 Falkon 浏览器"
-                checked={!!falkonVersion || falkonPending}
+                aria-label="选择 Google Chrome"
+                checked={!!chromeVersion || chromePending}
                 disabled={
                   lock ||
-                  !falkonAvailable ||
-                  !!falkonVersion ||
+                  !chromeAvailable || browserRunning ||
+                  !!chromeVersion ||
                   desktopPending ||
                   !!selected.length
                 }
-                onChange={(e) => chooseFalkon(e.target.checked)}
+                onChange={(e) => chooseChrome(e.target.checked)}
               />
               <div className="grow">
-                <strong>Falkon 浏览器</strong>
+                <strong>Google Chrome</strong>
                 <p>
                   {!text
                     ? "查询中…"
-                    : !falkonAvailable
+                    : !chromeAvailable
                       ? "请先更新管理脚本"
-                      : lines.includes("FALKON_RUNNING")
+                      : browserRunning
                         ? "正在处理软件包…"
-                        : falkonVersion
-                          ? "已安装 · " + falkonVersion
+                        : chromeVersion
+                          ? "已安装 · " + chromeVersion
                           : "未安装"}
                 </p>
               </div>
-              {text && !falkonAvailable && (
-                <button disabled={lock} onClick={() => showRefresh(true)}>
-                  更新管理脚本
+              {text && !chromeAvailable && (
+                <button disabled={lock} onClick={() => {
+                  setRefreshAsUser(true);
+                  showRefresh(true);
+                }}>
+                  用普通账号更新管理脚本
                 </button>
               )}
-              {falkonAvailable && falkonVersion && (
-                <button disabled={lock} onClick={() => showBrowser("update")}>
+              {chromeAvailable && chromeVersion && (
+                <button disabled={lock || browserRunning} onClick={() => showBrowser("update")}>
                   更新
                 </button>
               )}
-              {falkonAvailable && falkonVersion && (
-                <button disabled={lock} onClick={() => showBrowser("remove")}>
+              {chromeAvailable && chromeVersion && (
+                <button disabled={lock || browserRunning} onClick={() => showBrowser("remove")}>
                   卸载
                 </button>
               )}
             </div>
-            <p>安装后在 Ubuntu 远程桌面的应用菜单打开 Falkon。</p>
+            <p>安装后在 Ubuntu 远程桌面的应用菜单打开 Google Chrome。</p>
           </article>
         )}
         {(Object.keys(catalog) as Tool[]).map((k) => {
@@ -1369,7 +1378,7 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
                     lock ||
                     !softwareJobsReady ||
                     desktopPending ||
-                    falkonPending
+                    chromePending
                   }
                   onChange={(e) =>
                     select(

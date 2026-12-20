@@ -234,12 +234,12 @@ rdp_status(){
   if [[ $(passwd -S "$(id -un)" 2>/dev/null | awk '{print $2}' || true) != P ]]; then echo RDP_PASSWORD; fi
 }
 status(){
-  echo FALKON_V1
+  echo CHROME_V1
   echo PROBE_TRANSPORT_V1
-  local falkon
-  falkon=$(dpkg-query -W -f='${db:Status-Status}|${Version}' falkon 2>/dev/null || true)
-  if [[ "$falkon" == installed\|* && -x /usr/bin/falkon ]]; then
-    printf 'FALKON_VERSION|%s\n' "${falkon#*|}"
+  local chrome
+  chrome=$(dpkg-query -W -f='${db:Status-Status}|${Version}' google-chrome-stable 2>/dev/null || true)
+  if [[ "$chrome" == installed\|* && -x /usr/bin/google-chrome-stable ]]; then
+    printf 'CHROME_VERSION|%s\n' "${chrome#*|}"
   fi
   echo SOFTWARE_JOBS_V2
   echo NODE_RUNTIME_V1
@@ -281,9 +281,12 @@ status(){
 }
 task_status(){
   rdp_status
-  if systemctl is-active --quiet stone-bridge-falkon 2>/dev/null; then echo FALKON_RUNNING; fi
-  if [[ -r /var/lib/stone-bridge-falkon/latest.log ]]; then
-    tail -80 /var/lib/stone-bridge-falkon/latest.log | sed 's/^/FALKON_LOG|/'
+  if systemctl is-active --quiet stone-bridge-browser 2>/dev/null ||
+     systemctl is-active --quiet stone-bridge-falkon 2>/dev/null; then echo BROWSER_RUNNING; fi
+  if [[ -r /var/lib/stone-bridge-browser/latest.log ]]; then
+    tail -80 /var/lib/stone-bridge-browser/latest.log | sed 's/^/BROWSER_LOG|/'
+  elif [[ -r /var/lib/stone-bridge-falkon/latest.log ]]; then
+    tail -80 /var/lib/stone-bridge-falkon/latest.log | sed 's/^/BROWSER_LOG|/'
   fi
   if running; then echo WEB_ON; fi
   if ! flock -n lock true; then echo BUSY; fi

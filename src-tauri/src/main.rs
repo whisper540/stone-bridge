@@ -325,14 +325,14 @@ impl Core {
         let mut compressed_manager = GzEncoder::new(Vec::new(), Compression::default());
         compressed_manager.write_all(include_str!("manager.sh").replace('\r', "").as_bytes())?;
         let manager = STANDARD.encode(compressed_manager.finish()?);
-        if matches!(mode, "rdp_install" | "falkon_package") {
+        if matches!(mode, "rdp_install" | "browser_package") {
             let (body, expected, task) = if mode == "rdp_install" {
                 (include_str!("rdp.sh"), "RDP_STARTED", "桌面安装")
             } else {
                 if !matches!(input.action.as_str(), "install" | "update" | "remove") {
-                    return Err("不支持的 Falkon 操作".into());
+                    return Err("不支持的浏览器操作".into());
                 }
-                (include_str!("falkon.sh"), "FALKON_STARTED", "Falkon 任务")
+                (include_str!("browser.sh"), "BROWSER_STARTED", "浏览器任务")
             };
             let (brand, key_id) = if s.id.starts_with("ob-") {
                 ("office-bridge", &s.id)
@@ -809,7 +809,7 @@ impl Core {
             return Err("已撤销，请完成云端清理".into());
         }
         match op {
-            "upgrade" | "refresh" | "refresh-user" | "set_password" | "rdp_install" | "falkon_package" => {
+            "upgrade" | "refresh" | "refresh-user" | "set_password" | "rdp_install" | "browser_package" => {
                 let result = self.prepare(Input { site: s, ..input }, op);
                 if result.is_ok() && matches!(op, "refresh" | "refresh-user") {
                     l.awaiting_probe_update = false;
@@ -936,6 +936,8 @@ impl Core {
                                 && !line.starts_with("RDP running ")
                                 && *line != "FALKON_RUNNING"
                                 && !line.starts_with("FALKON_LOG|")
+                                && *line != "BROWSER_RUNNING"
+                                && !line.starts_with("BROWSER_LOG|")
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
