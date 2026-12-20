@@ -4,9 +4,13 @@ B 通过两条出站 SSH 连接分别与 Ubuntu C、D 配对。随包携带 ssh�
 
 ## 安装包下载
 
-正式版本提供 Windows x64 的 `.exe` 安装包和 Apple 芯片 Mac 的 `.dmg` 安装包。仓库成员登录 GitHub 后可下载。 [GitHub Releases](https://github.com/whisper540/stone-bridge/releases)
+正式版本提供 Windows x64 的 `.exe` 安装包和 Apple 芯片 Mac 的 `.dmg` 安装包。 [GitHub Releases](https://github.com/whisper540/stone-bridge/releases)
 
 在 Actions 的 **Build installers** 页面点击 **Run workflow** 可以为指定分支手动打包。构建成功后，在该次运行的 **Artifacts** 下载两个平台的安装包。推送与项目版本一致的 `v<版本>` 标签后，两个平台均构建通过才会发布到 Releases。 [打包工作流](https://github.com/whisper540/stone-bridge/actions/workflows/installers.yml)
+
+从 v0.1.20 起，stone-bridge 每次启动检查一次更新。发现新版后点击「立即升级」即可下载安装。升级会重启应用并断开反向隧道，服务器配置会保留。Windows 免安装版使用同一个安装程序，首次升级后请从已安装的应用入口启动。macOS 请先把应用从 DMG 拖到「应用程序」再打开。
+
+发布工作流使用仓库 Actions 密钥 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 签署更新包。后续发版须使用与应用内公钥匹配的同一签名密钥。GitHub Release 附带的 `latest.json` 和 `.app.tar.gz` 用于应用内升级。
 
 ## 试装前
 

@@ -26,6 +26,7 @@ use tauri::Manager;
 mod account;
 mod aliases;
 mod tray;
+mod updates;
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 static EXITING: AtomicBool = AtomicBool::new(false);
 const PROBE_UPDATE_REQUIRED: &str =
@@ -1067,6 +1068,8 @@ fn main() {
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Available::default())
         .setup(|app| {
             let mut root = app.path().app_local_data_dir()?;
             let legacy = root.with_file_name("com.officebridge.desktop");
@@ -1126,7 +1129,7 @@ fn main() {
             app.manage(c.clone());
             tray::setup(app, c.clone())?;
             thread::spawn(move || while !EXITING.load(Ordering::Relaxed) {
-                if c.standard {
+                if c.standard && !updates::stopping_for_update() {
                     for s in c
                         .sites()
                         .unwrap_or_default()
@@ -1141,7 +1144,8 @@ fn main() {
                                 thread::spawn(move || {
                                     let link = c.link(&s.id);
                                     let mut l = link.lock().unwrap();
-                                    if !EXITING.load(Ordering::Relaxed) && !l.alive()
+                                    if !EXITING.load(Ordering::Relaxed)
+                                        && !updates::stopping_for_update() && !l.alive()
                                         && c.sites()
                                             .unwrap_or_default()
                                             .iter()
@@ -1164,23 +1168,31 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![office])
+        .invoke_handler(tauri::generate_handler![
+            office,
+            updates::check_for_update,
+            updates::install_update
+        ])
         .build(tauri::generate_context!())
         .expect("stone-bridge")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 EXITING.store(true, Ordering::Relaxed);
-                let c = app.state::<Arc<Core>>();
-                for s in c.sites().unwrap_or_default() {
-                    if validate(&s).is_ok() {
-                        let link = c.link(&s.id);
-                        let mut state = link.lock().unwrap();
-                        state.web = None;
-                        let _ = c.clear(&s, &mut state);
-                    }
-                }
+                stop_connections(app);
             }
         });
+}
+
+fn stop_connections(app: &tauri::AppHandle) {
+    let c = app.state::<Arc<Core>>();
+    for s in c.sites().unwrap_or_default() {
+        if validate(&s).is_ok() {
+            let link = c.link(&s.id);
+            let mut state = link.lock().unwrap();
+            state.web = None;
+            let _ = c.clear(&s, &mut state);
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

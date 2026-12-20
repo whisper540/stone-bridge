@@ -62,6 +62,25 @@ jobs:
         run: |
           brew list --versions openssl@3 || brew install openssl@3
           bash scripts/package-macos.sh
+      - name: Sign in-app updates
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${TAURI_SIGNING_PRIVATE_KEY:?Missing update signing key}"
+          version=${GITHUB_REF_NAME#v}
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            update="artifacts/stone-bridge_${version}_x64-setup.exe"
+          else
+            update="artifacts/stone-bridge_${version}_macos-arm64.app.tar.gz"
+            # Archive the same codesigned app that passed verification for the DMG.
+            COPYFILE_DISABLE=1 tar -czf "$update" -C src-tauri/target/release/bundle/macos stone-bridge.app
+          fi
+          npm run tauri -- signer sign --app-version "$version" "$update"
+          test -s "$update.sig"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
@@ -79,16 +98,29 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: installers
-      - name: Publish installers
+      - name: Publish installers and signed updates
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          shopt -s failglob
-          installers=(installers/windows-x64/*.exe installers/macos-arm64/*.dmg)
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${installers[@]}"
-          else
-            gh release create "$GITHUB_REF_NAME" "${installers[@]}" --verify-tag --generate-notes
-          fi
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          windows="installers/windows-x64/stone-bridge_${version}_x64-setup.exe"
+          macos="installers/macos-arm64/stone-bridge_${version}_macos-arm64.app.tar.gz"
+          dmg="installers/macos-arm64/stone-bridge_${version}_macos-arm64.dmg"
+          release_url="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$GITHUB_REF_NAME"
+          test -s "$windows"
+          test -s "$macos"
+          test -s "$dmg"
+          test -s "$windows.sig"
+          test -s "$macos.sig"
+          jq -n --arg version "$version" \
+            --arg windows_url "$release_url/${windows##*/}" --rawfile windows_sig "$windows.sig" \
+            --arg macos_url "$release_url/${macos##*/}" --rawfile macos_sig "$macos.sig" \
+            '{version: $version, platforms: {
+              "windows-x86_64": {url: $windows_url, signature: ($windows_sig | rtrimstr("\n") | rtrimstr("\r"))},
+              "darwin-aarch64": {url: $macos_url, signature: ($macos_sig | rtrimstr("\n") | rtrimstr("\r"))}
+            }}' > latest.json
+          gh release create "$GITHUB_REF_NAME" "$windows" "$dmg" "$macos" latest.json \
+            --verify-tag --generate-notes

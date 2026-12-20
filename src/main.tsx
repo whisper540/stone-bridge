@@ -1,4 +1,5 @@
 import { demo, simulate } from "./demo";
+import { AppUpdate } from "./AppUpdate";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
@@ -160,6 +161,7 @@ function App() {
         </footer>
       </aside>
       <main>
+        {!demo && <AppUpdate />}
         {demo && (
           <div className="warning">
             离线体验 · C 和 D
