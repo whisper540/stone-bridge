@@ -1179,6 +1179,9 @@ fn main() {
             if let tauri::RunEvent::Exit = event {
                 EXITING.store(true, Ordering::Relaxed);
                 stop_connections(app);
+                // LaunchServices can start the replacement before this process exits.
+                #[cfg(target_os = "macos")]
+                let _ = app.state::<fs::File>().unlock();
             }
         });
 }
