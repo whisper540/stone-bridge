@@ -10,13 +10,7 @@ fn revoking_offline_removes_only_one_local_grant() {
         standard: true,
         links: Default::default(),
     };
-    c.db()
-        .unwrap()
-        .execute(
-            "CREATE TABLE sites(id TEXT PRIMARY KEY,data TEXT NOT NULL)",
-            [],
-        )
-        .unwrap();
+    c.init_db().unwrap();
     let mut rows = vec![];
     for label in ["c", "d"] {
         let s = Site {
@@ -64,5 +58,37 @@ fn revoking_offline_removes_only_one_local_grant() {
         .is_err());
     c.dispatch("all", Input::default()).unwrap();
     assert!(c.sites().unwrap().iter().all(|s| !s.enabled));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn server_order_survives_database_reopen_and_other_site_changes() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&root).unwrap();
+    let core = Core {
+        root: root.clone(),
+        bin: root.clone(),
+        user: "office".into(),
+        standard: true,
+        links: Default::default(),
+    };
+    core.db().unwrap().execute(
+        "CREATE TABLE sites(id TEXT PRIMARY KEY,data TEXT NOT NULL)",
+        [],
+    ).unwrap();
+    let site = |id: &str| Site { id: id.into(), ..Default::default() };
+    for id in ["a", "b", "c"] {
+        core.save(&site(id)).unwrap();
+    }
+    core.init_db().unwrap();
+    let order = || core.sites().unwrap().into_iter().map(|site| site.id).collect::<Vec<_>>();
+    assert_eq!(order(), ["a", "b", "c"]);
+    core.move_site("c", "a", true).unwrap();
+    core.move_site("a", "b", false).unwrap();
+    core.save(&Site { enabled: true, ..site("b") }).unwrap();
+    core.save(&site("d")).unwrap();
+    assert!(core.move_site("c", "missing", false).is_err());
+    assert_eq!(order(), ["c", "b", "a", "d"]);
+    assert!(core.sites().unwrap()[1].enabled);
     fs::remove_dir_all(root).unwrap();
 }

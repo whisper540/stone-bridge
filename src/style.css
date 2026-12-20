@@ -115,6 +115,26 @@ section {
 section header {
   margin: 0;
 }
+.server-card[data-dragging="true"] {
+  opacity: 0.6;
+}
+.server-card[data-drop="before"] {
+  box-shadow: 0 -4px 0 #11775f;
+}
+.server-card[data-drop="after"] {
+  box-shadow: 0 4px 0 #11775f;
+}
+.server-order-handle {
+  padding: 7px;
+  cursor: grab;
+}
+.server-order-handle:active {
+  cursor: grabbing;
+}
+.server-order-handle:focus-visible {
+  outline: 2px solid #11775f;
+  outline-offset: 2px;
+}
 small,
 p {
   color: #647a75;

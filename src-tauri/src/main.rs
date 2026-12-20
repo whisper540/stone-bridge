@@ -57,6 +57,8 @@ struct Input {
     create: bool,
     action: String,
     custom_alias: String,
+    target_id: String,
+    before: bool,
 }
 struct Process(Child);
 struct TemporaryKey(PathBuf);
@@ -241,14 +243,50 @@ impl Core {
         db.busy_timeout(Duration::from_secs(5))?;
         Ok(db)
     }
-    fn sites(&self) -> Res<Vec<Site>> {
-        let db = self.db()?;
-        let mut stmt = db.prepare("SELECT data FROM sites ORDER BY rowid")?;
+    fn init_db(&self) -> Res<()> {
+        self.db()?.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sites(id TEXT PRIMARY KEY,data TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS software_cache(id TEXT PRIMARY KEY, report TEXT NOT NULL, checked_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS site_order(id TEXT PRIMARY KEY, position INTEGER NOT NULL);",
+        )?;
+        Ok(())
+    }
+    fn ordered_sites(db: &Connection) -> Res<Vec<Site>> {
+        let mut stmt = db.prepare(
+            "SELECT sites.data FROM sites LEFT JOIN site_order ON site_order.id = sites.id
+             ORDER BY site_order.position IS NULL, site_order.position, sites.rowid",
+        )?;
         let mut r = Vec::new();
         for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
             r.push(serde_json::from_str(&row?)?)
         }
         Ok(r)
+    }
+    fn sites(&self) -> Res<Vec<Site>> {
+        Self::ordered_sites(&self.db()?)
+    }
+    fn move_site(&self, id: &str, target_id: &str, before: bool) -> Res<()> {
+        if id == target_id {
+            return Ok(());
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut sites = Self::ordered_sites(&tx)?;
+        let from = sites.iter().position(|site| site.id == id).ok_or("找不到要移动的服务器")?;
+        let site = sites.remove(from);
+        let target = sites.iter().position(|site| site.id == target_id).ok_or("找不到目标服务器")?;
+        sites.insert(target + usize::from(!before), site);
+        {
+            let mut write = tx.prepare(
+                "INSERT INTO site_order(id, position) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET position = excluded.position",
+            )?;
+            for (position, site) in sites.iter().enumerate() {
+                write.execute(rusqlite::params![site.id, position as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
     fn save(&self, s: &Site) -> Res<()> {
         self.db()?.execute(
@@ -785,6 +823,10 @@ impl Core {
         if op == "prepare" {
             return self.prepare(input, "prepare");
         }
+        if op == "move-site" {
+            self.move_site(&input.site.id, &input.target_id, input.before)?;
+            return Ok(Value::Null);
+        }
         if op == "all" {
             for s in self.sites()? {
                 self.dispatch(
@@ -876,10 +918,12 @@ impl Core {
                     fs::remove_file(dir.join("client"))?;
                     result.map_err(|e| format!("本机已停用，云端清理待重试 {e}"))?;
                     vault(&s.id)?.delete_credential()?;
-                    self.db()?
-                        .execute("DELETE FROM sites WHERE id=?1", [&s.id])?;
-                    self.db()?
-                        .execute("DELETE FROM software_cache WHERE id=?1", [&s.id])?;
+                    let mut db = self.db()?;
+                    let tx = db.transaction()?;
+                    tx.execute("DELETE FROM sites WHERE id=?1", [&s.id])?;
+                    tx.execute("DELETE FROM software_cache WHERE id=?1", [&s.id])?;
+                    tx.execute("DELETE FROM site_order WHERE id=?1", [&s.id])?;
+                    tx.commit()?;
                     fs::remove_dir_all(dir)?;
                 }
             }
@@ -1069,10 +1113,7 @@ fn main() {
                 standard,
                 links: Default::default(),
             });
-            c.db().map_err(|e| e.to_string())?.execute_batch(
-                "CREATE TABLE IF NOT EXISTS sites(id TEXT PRIMARY KEY,data TEXT NOT NULL);
-                 CREATE TABLE IF NOT EXISTS software_cache(id TEXT PRIMARY KEY, report TEXT NOT NULL, checked_at INTEGER NOT NULL);",
-            )?;
+            c.init_db().map_err(|e| e.to_string())?;
             for mut site in c.sites().map_err(|e| e.to_string())? {
                 if site.enabled {
                     site.enabled = false;

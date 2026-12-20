@@ -1,5 +1,5 @@
 import { demo, simulate } from "./demo";
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Box,
   SquareTerminal,
+  GripVertical,
 } from "lucide-react";
 import "./style.css";
 const blank = {
@@ -34,6 +35,10 @@ const blank = {
 type Site = typeof blank;
 type Row = { site: Site; message: string; verified: boolean; command: string };
 type Data = { user: string; standard: boolean; ready: boolean; sites: Row[] };
+function isDropBefore(event: React.DragEvent<HTMLElement>) {
+  const bounds = event.currentTarget.getBoundingClientRect();
+  return event.clientY < bounds.top + bounds.height / 2;
+}
 const call = <T = unknown,>(op: string, input: object = {}) =>
   demo
     ? (simulate(op, input) as Promise<T>)
@@ -49,10 +54,16 @@ function App() {
     [renameSite, setRenameSite] = useState<Site>(),
     [aliasRefresh, setAliasRefresh] = useState<Site>(),
     [upgrade, upgradeSite] = useState<Site>();
-  const refresh = () =>
-    call<Data>("list")
-      .then(set)
-      .catch((e) => error(String(e)));
+  const [dragging, setDragging] = useState<string>();
+  const [dropTarget, setDropTarget] = useState<{ id: string; before: boolean }>();
+  const [savingOrder, setSavingOrder] = useState(false);
+  const refreshSequence = useRef(0);
+  const refresh = () => {
+    const sequence = ++refreshSequence.current;
+    return call<Data>("list")
+      .then((latest) => { if (sequence === refreshSequence.current) set(latest); })
+      .catch((e) => { if (sequence === refreshSequence.current) error(String(e)); });
+  };
   useEffect(() => {
     refresh();
     isEnabled()
@@ -76,6 +87,24 @@ function App() {
     } finally {
       busy("");
       refresh();
+    }
+  }
+  function endDrag() {
+    setDragging(undefined);
+    setDropTarget(undefined);
+  }
+  async function moveSite(id: string, targetId: string, before: boolean) {
+    endDrag();
+    if (savingOrder || id === targetId) return;
+    setSavingOrder(true);
+    error("");
+    try {
+      await call("move-site", { site: { id }, target_id: targetId, before });
+      await refresh();
+    } catch (e) {
+      error(String(e));
+    } finally {
+      setSavingOrder(false);
     }
   }
   const row = data?.sites.find((r) => r.site.id === page);
@@ -200,10 +229,58 @@ function App() {
                 </p>
               </section>
             )}
-            {data?.sites.map(({ site: s, verified, message, command }) => (
-              <section key={s.id}>
+            {data?.sites.map(({ site: s, verified, message, command }, index) => (
+              <section
+                key={s.id}
+                className="server-card"
+                data-drop={dropTarget?.id === s.id ? (dropTarget.before ? "before" : "after") : undefined}
+                data-dragging={dragging === s.id || undefined}
+                onDragOver={(event) => {
+                  if (!dragging || dragging === s.id || savingOrder) return;
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = "move";
+                  const before = isDropBefore(event);
+                  if (dropTarget?.id !== s.id || dropTarget.before !== before) {
+                    setDropTarget({ id: s.id, before });
+                  }
+                }}
+                onDragLeave={(event) => {
+                  if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+                  setDropTarget((target) => target?.id === s.id ? undefined : target);
+                }}
+                onDrop={(event) => {
+                  if (!dragging || dragging === s.id) return;
+                  event.preventDefault();
+                  void moveSite(dragging, s.id, isDropBefore(event));
+                }}
+              >
                 <header>
                   <h2>
+                    {data.sites.length > 1 && (
+                      <button
+                        type="button"
+                        className="server-order-handle"
+                        draggable={!savingOrder}
+                        aria-disabled={savingOrder}
+                        aria-label={`调整 ${s.label} 的顺序`}
+                        title="拖动调整顺序，或聚焦后按上下方向键"
+                        onDragStart={(event) => {
+                          event.dataTransfer.effectAllowed = "move";
+                          event.dataTransfer.setData("text/plain", s.id);
+                          setDragging(s.id);
+                        }}
+                        onDragEnd={endDrag}
+                        onKeyDown={(event) => {
+                          const up = event.key === "ArrowUp";
+                          if (!up && event.key !== "ArrowDown") return;
+                          event.preventDefault();
+                          const target = data.sites[index + (up ? -1 : 1)];
+                          if (target) void moveSite(s.id, target.site.id, up);
+                        }}
+                      >
+                        <GripVertical aria-hidden="true" />
+                      </button>
+                    )}
                     <Server />
                     {s.label}
                   </h2>

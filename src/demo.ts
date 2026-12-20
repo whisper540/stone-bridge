@@ -10,7 +10,7 @@ const states = ["C", "D"].map((label) => ({
 }));
 export async function simulate(
   op: string,
-  input: { site?: { id: string }; action?: string },
+  input: { site?: { id: string }; action?: string; target_id?: string; before?: boolean },
 ) {
   if (op === "list")
     return {
@@ -41,6 +41,14 @@ export async function simulate(
   }
   const s = states.find((x) => x.id === input.site?.id);
   if (!s) throw Error("体验模式不支持真实配对");
+  if (op === "move-site") {
+    const target = states.find((x) => !x.removed && x.id === input.target_id);
+    if (s.removed || !target) throw Error("找不到要排序的服务器");
+    if (s === target) return;
+    states.splice(states.indexOf(s), 1);
+    states.splice(states.indexOf(target) + (input.before ? 0 : 1), 0, s);
+    return;
+  }
   if (op === "revoke") {
     s.removed = true;
     return;
