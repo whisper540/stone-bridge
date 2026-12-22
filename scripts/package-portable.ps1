@@ -5,9 +5,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $version = node -p "require('./package.json').version"
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the app version' }
 if (!$Output) { $Output = "artifacts/stone-bridge_${version}_x64-portable.zip" }
 $outputPath = [IO.Path]::GetFullPath($Output)
 $source = (Resolve-Path -LiteralPath $Binary).Path
+if ((Get-Item -LiteralPath $source).VersionInfo.ProductVersion -ne $version) {
+    throw "Portable executable version does not match $version"
+}
 $payload = (Resolve-Path -LiteralPath 'src-tauri/payload').Path
 foreach ($file in @('ssh.exe', 'sshd.exe', 'ssh-keygen.exe', 'sftp-server.exe')) {
     if (!(Test-Path -LiteralPath (Join-Path $payload $file) -PathType Leaf)) { throw "Missing OpenSSH file: $file" }

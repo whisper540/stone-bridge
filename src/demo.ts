@@ -5,12 +5,13 @@ const states = ["C", "D"].map((label) => ({
   enabled: false,
   removed: false,
   web: false,
+  cloudcliPort: null as number | null,
   tools: new Set<string>(label === "C" ? ["gh"] : ["node"]),
   log: "",
 }));
 export async function simulate(
   op: string,
-  input: { site?: { id: string }; action?: string; target_id?: string; before?: boolean },
+  input: { site?: { id: string }; action?: string; target_id?: string; before?: boolean; local_port?: number | null },
 ) {
   if (op === "list")
     return {
@@ -27,6 +28,7 @@ export async function simulate(
             host: s.label.toLowerCase() + ".example.invalid",
             port: 22,
             remote: 2222,
+            cloudcli_port: s.cloudcliPort,
             enabled: s.enabled,
             revoked: false,
           },
@@ -42,6 +44,10 @@ export async function simulate(
   }
   const s = states.find((x) => x.id === input.site?.id);
   if (!s) throw Error("体验模式不支持真实配对");
+  if (op === "cloudcli-port") {
+    s.cloudcliPort = input.local_port ?? null;
+    return;
+  }
   if (op === "hardware-status" || op === "hardware-live") {
     if (op === "hardware-live" && !s.enabled) return null;
     return [

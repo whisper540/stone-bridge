@@ -12,10 +12,16 @@ body {
 aside {
   position: fixed;
   inset: 0 auto 0 0;
+  display: flex;
+  flex-direction: column;
   width: 206px;
-  padding: 32px 16px;
+  padding: 32px 16px 20px;
   background: #103c36;
   color: white;
+  overflow-y: auto;
+}
+aside > * {
+  flex-shrink: 0;
 }
 aside h2 {
   padding-left: 8px;
@@ -25,9 +31,9 @@ aside small {
   color: #a4cbc1;
   padding-left: 10px;
 }
-footer {
-  position: absolute;
-  bottom: 28px;
+aside footer {
+  margin-top: auto;
+  padding-top: 20px;
 }
 footer label {
   display: flex;
@@ -165,20 +171,26 @@ b {
   border-radius: 8px;
 }
 .update-notice {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 16px;
+  border-top: 1px solid #4b766d;
+  padding: 10px 8px 0;
 }
 .update-notice.has-update {
-  border: 1px solid #b9d9cb;
+  border: 1px solid #4b766d;
   border-radius: 9px;
-  padding: 10px 14px;
-  background: #e8f5ee;
+  padding-bottom: 6px;
+  background: #204c44;
 }
 .update-notice small {
   display: block;
+  padding-left: 0;
+}
+.update-notice button {
+  justify-content: center;
+  padding: 6px 8px;
+  border: 1px solid #4b766d;
+}
+.update-notice .primary {
+  background: #116b55;
 }
 .server-resource-grid {
   display: grid;

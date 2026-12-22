@@ -62,7 +62,7 @@ export function AppUpdate() {
         <strong>
           {status?.latest
             ? `发现新版本 v${status.latest}`
-            : `stone-bridge${version ? ` v${version}` : ""}`}
+            : version ? `当前版本 v${version}` : "版本更新"}
         </strong>
         {checking && <small>正在检查更新…</small>}
         {!checking && !error && status?.latest === null && <small>已是最新版本</small>}

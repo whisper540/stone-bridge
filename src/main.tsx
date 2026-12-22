@@ -30,6 +30,7 @@ const blank = {
   user: "office",
   admin: "root",
   remote: 2222,
+  cloudcli_port: null as number | null,
   pin: "",
   enabled: false,
   revoked: false,
@@ -159,10 +160,10 @@ function App() {
             />
             登录后自动启动
           </label>
+          {!demo && <AppUpdate />}
         </footer>
       </aside>
       <main>
-        {!demo && <AppUpdate />}
         {demo && (
           <div className="warning">
             离线体验 · C 和 D
@@ -844,6 +845,7 @@ const catalog = {
 };
 type Tool = keyof typeof catalog;
 type SoftwareReport = { report: string; checkedAt: number };
+type CloudCliForward = { port: number; preferredPort: number };
 const readHardware = (id: string, liveOnly: boolean) =>
   call<string | null>(liveOnly ? "hardware-live" : "hardware-status", { site: { id } });
 function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () => void }) {
@@ -858,6 +860,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
     [notice, setNotice] = useState("");
   const [webMessage, webNote] = useState(""),
     [webUrl, setWebUrl] = useState("");
+  const [portEditor, setPortEditor] = useState<string>();
   const [claudeMessage, setClaudeMessage] = useState("");
   const [desktopDialog, showDesktop] = useState(false);
   const [browserDialog, showBrowser] = useState<BrowserAction>();
@@ -870,6 +873,24 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const [nodeVersionOpen, setNodeVersionOpen] = useState(false);
   const [nodeVersion, setNodeVersion] = useState("");
   const request = (action: string) => call<string>("manage", { site, action });
+  async function saveCloudCliPort(value: string) {
+    const text = value.trim();
+    const port = text ? Number(text) : null;
+    if (text && (!/^\d{1,5}$/.test(text) || !port || port > 65535)) {
+      webNote("请输入 1 到 65535 之间的端口号。");
+      return;
+    }
+    busy(true);
+    try {
+      await call("cloudcli-port", { site, local_port: port });
+      setPortEditor(undefined);
+      webNote(port ? `已保存首选端口 ${port}，下次打开时应用。` : "下次打开时会自动选择并记住端口。");
+    } catch (e) {
+      webNote(String(e));
+    } finally {
+      busy(false);
+    }
+  }
   const applyReport = ({ report, checkedAt }: SoftwareReport) => {
     update(report);
     setCheckedAt(checkedAt);
@@ -1041,23 +1062,26 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
         );
         setWebUrl("");
       }
-      const v = await request(
-        tools.length ? "job " + action + " " + tools.join(" ") + (version ? " " + version : "") : action,
-      );
-      if (action === "env-check" || action === "env-repair") {
-        setReport(v);
-        return;
-      }
-      if (action === "claude-repair") setClaudeMessage(v);
       if (!demo && (action === "start" || action === "restart")) {
-        const url = "http://127.0.0.1:" + v;
+        const { port, preferredPort } = await call<CloudCliForward>("manage", { site, action });
+        const url = `http://127.0.0.1:${port}/`;
+        const fallback = port === preferredPort ? "" : `首选端口 ${preferredPort} 暂不可用，本次使用 ${port}。`;
         setWebUrl(url);
         try {
           await openUrl(url);
-          webNote("已请求浏览器打开网页。若未弹出，可复制本机地址。");
+          webNote(fallback + "已请求浏览器打开网页。若未弹出，可复制本机地址。");
         } catch {
-          webNote("网页已就绪，浏览器未能自动打开，请复制本机地址。");
+          webNote(fallback + "网页已就绪，请复制地址到浏览器打开。");
         }
+      } else {
+        const v = await request(
+          tools.length ? "job " + action + " " + tools.join(" ") + (version ? " " + version : "") : action,
+        );
+        if (action === "env-check" || action === "env-repair") {
+          setReport(v);
+          return;
+        }
+        if (action === "claude-repair") setClaudeMessage(v);
       }
       if (action === "stop") webNote("已停止");
       select([]);
@@ -1608,6 +1632,10 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                     >
                       打开 CloudCLI
                     </button>
+                    <button disabled={loading} onClick={() => setPortEditor(String(site.cloudcli_port ?? ""))}>
+                      设置本地端口
+                    </button>
+                    <small>{site.cloudcli_port ? `首选端口 ${site.cloudcli_port}` : "首次打开时自动分配端口"}</small>
                     {web && (
                       <>
                         <button
@@ -1624,6 +1652,19 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                       </>
                     )}
                   </div>
+                  {portEditor !== undefined && (
+                    <form className="actions" onSubmit={(event) => {
+                      event.preventDefault();
+                      void saveCloudCliPort(portEditor);
+                    }}>
+                      <label>首选本地端口
+                        <input inputMode="numeric" value={portEditor} onChange={(event) => setPortEditor(event.target.value)} />
+                      </label>
+                      <button type="submit" disabled={loading}>保存端口</button>
+                      <button type="button" disabled={loading} onClick={() => setPortEditor(undefined)}>取消</button>
+                      <small>留空则在下次打开时重新分配。</small>
+                    </form>
+                  )}
                   {webMessage && <p role="status">{webMessage}</p>}
                   {webUrl && (
                     <div className="code">

@@ -25,6 +25,7 @@ use std::{
 use tauri::Manager;
 mod account;
 mod aliases;
+mod cloudcli;
 mod tray;
 mod updates;
 #[cfg(windows)]
@@ -48,6 +49,7 @@ struct Site {
     pin: String,
     public: String,
     remote: u16,
+    cloudcli_port: Option<u16>,
     enabled: bool,
     revoked: bool,
 }
@@ -63,6 +65,7 @@ struct Input {
     custom_alias: String,
     target_id: String,
     before: bool,
+    local_port: Option<u16>,
 }
 struct Process(Child);
 struct TemporaryKey(PathBuf);
@@ -976,6 +979,14 @@ impl Core {
                     None => Value::Null,
                 });
             }
+            "cloudcli-port" => {
+                if input.local_port == Some(0) {
+                    return Err("端口号须为 1 到 65535".into());
+                }
+                s.cloudcli_port = input.local_port;
+                self.save(&s)?;
+                return Ok(Value::Null);
+            }
             "manage" | "hardware-status" => {
                 let a = if op == "hardware-status" {
                     "hardware-status"
@@ -1049,37 +1060,7 @@ impl Core {
                     l.web = None
                 }
                 if matches!(a, "start" | "restart") {
-                    l.web = None;
-                    let port = free_port()?;
-                    let mut p = Process(
-                        self.ssh(&s)?
-                            .args([
-                                "-N",
-                                "-o",
-                                "ExitOnForwardFailure=yes",
-                                "-L",
-                                &format!("127.0.0.1:{port}:127.0.0.1:3001"),
-                                &s.host,
-                            ])
-                            .stdin(Stdio::null())
-                            .spawn()?,
-                    );
-                    let deadline = Instant::now() + Duration::from_secs(20);
-                    while Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(150));
-                        if p.0.try_wait()?.is_some() {
-                            return Err("本地转发失败".into());
-                        }
-                        if web_ready(port) && p.0.try_wait()?.is_none() {
-                            l.web = Some(p);
-                            l.web_port = port;
-                            return Ok(json!(port));
-                        }
-                    }
-                    return Err(
-                        "CloudCLI 已监听，但通过 SSH 转发访问首页超时或返回异常，请检查服务日志"
-                            .into(),
-                    );
+                    return self.open_cloudcli(&mut s, &mut l);
                 }
                 return Ok(json!(out));
             }
