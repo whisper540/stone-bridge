@@ -1,7 +1,7 @@
 import { demo, simulate } from "./demo";
 import { AppUpdate } from "./AppUpdate";
 import { ServerHardware } from "./ServerHardware";
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useId, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -18,6 +18,8 @@ import {
   Box,
   SquareTerminal,
   GripVertical,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import "./style.css";
 const blank = {
@@ -77,7 +79,7 @@ function App() {
   }, []);
   async function act(op: string, site?: Site) {
     if (
-      op === "revoke" &&
+      (op === "revoke" || op === "forget-local") &&
       (!site || site.id !== removal?.id || typedName !== site.label)
     )
       return;
@@ -119,19 +121,20 @@ function App() {
           stone-bridge
         </h2>
         <small>工作空间</small>
-        <button className={!page ? "chosen" : ""} onClick={() => go("")}>
-          <Monitor />
-          连接总览
+        <button className={!page ? "sidebar-nav chosen" : "sidebar-nav"} onClick={() => go("")}>
+          <Monitor aria-hidden="true" />
+          <span>连接总览</span>
         </button>
         {data?.sites.map((r) => (
           <button
             disabled={r.site.revoked}
             key={r.site.id}
-            className={r.site.id === page ? "chosen" : ""}
+            className={r.site.id === page ? "sidebar-nav chosen" : "sidebar-nav"}
+            title={"管理 " + r.site.label}
             onClick={() => go(r.site.id)}
           >
-            <Server />
-            管理 {r.site.label}
+            <Server aria-hidden="true" />
+            <span>管理 {r.site.label}</span>
           </button>
         ))}
         <footer>
@@ -362,7 +365,7 @@ function App() {
                       setRemoval(s);
                     }}
                   >
-                    {s.revoked ? "重试清理" : "解除授权"}
+                    {s.revoked ? "处理待清理绑定" : "解除绑定"}
                   </button>
                 </div>
               </section>
@@ -372,25 +375,26 @@ function App() {
                 <section
                   role="dialog"
                   aria-modal="true"
-                  aria-label="确认解除授权"
+                  aria-label="确认解除绑定"
                 >
-                  <h2>{removal.revoked ? "重试清理" : "解除授权"}</h2>
+                  <h2>解除绑定</h2>
                   <p>
                     {removal.user}@{removal.host} ·
-                    将删除此配对的密钥和连接记录。恢复访问需要重新部署。临时停用请用「断开」。
+                    解除后，本机将删除这台服务器的配对密钥和连接记录。恢复访问需要重新部署。
                   </p>
+                  <p>服务器离线或已释放时，可以选择「仅从本机移除」。云端的授权记录需要到服务器上清理。</p>
                   <label>
                     输入服务器名称 {removal.label} 以确认
                     <input
+                      autoFocus
                       value={typedName}
                       autoComplete="off"
                       onChange={(e) => setTypedName(e.target.value)}
                     />
                   </label>
-                  <div className="actions">
+                  <div className="actions flex-wrap">
                     <button onClick={() => setRemoval(undefined)}>取消</button>
                     <button
-                      className="danger"
                       disabled={
                         !!pending || !typedName || typedName !== removal.label
                       }
@@ -400,7 +404,18 @@ function App() {
                         setTypedName("");
                       }}
                     >
-                      确认清理配对
+                      {removal.revoked ? "重试云端清理" : "解除绑定并清理云端"}
+                    </button>
+                    <button
+                      className="danger"
+                      disabled={!!pending || !typedName || typedName !== removal.label}
+                      onClick={() => {
+                        void act("forget-local", removal);
+                        setRemoval(undefined);
+                        setTypedName("");
+                      }}
+                    >
+                      仅从本机移除
                     </button>
                   </div>
                 </section>
@@ -543,6 +558,46 @@ const browserActions = {
   remove: "卸载 Chrome",
 };
 type BrowserAction = keyof typeof browserActions;
+function PasswordField({
+  label,
+  autoComplete,
+  value,
+  onChange,
+}: {
+  label: React.ReactNode;
+  autoComplete: "off" | "new-password";
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const id = useId();
+  const [visible, setVisible] = useState(false);
+  const toggleLabel = visible ? "隐藏密码" : "显示密码";
+  return (
+    <div>
+      <label htmlFor={id}>{label}</label>
+      <div className="password-input">
+        <input
+          id={id}
+          type={visible ? "text" : "password"}
+          autoComplete={autoComplete}
+          autoCapitalize="none"
+          spellCheck={false}
+          value={value}
+          onChange={(event) => {
+            const next = event.currentTarget.value;
+            if (!next) setVisible(false);
+            onChange(next);
+          }}
+        />
+        <button type="button" className="password-toggle" aria-controls={id}
+          aria-label={toggleLabel} title={toggleLabel} onClick={() => setVisible(!visible)}>
+          {visible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function Pair({
   name,
   close,
@@ -707,24 +762,18 @@ function Pair({
         <fieldset disabled={loading} className="grid grid-cols-2 gap-3">
           {passwordForm && (
             <>
-              <label>
-                普通用户新密码{creating ? "（可选）" : ""}
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={userPassword}
-                  onChange={(e) => setUserPassword(e.target.value)}
-                />
-              </label>
-              <label>
-                确认新密码
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={repeat}
-                  onChange={(e) => setRepeat(e.target.value)}
-                />
-              </label>
+              <PasswordField
+                label={"普通用户新密码" + (creating ? "（可选）" : "")}
+                autoComplete="new-password"
+                value={userPassword}
+                onChange={setUserPassword}
+              />
+              <PasswordField
+                label="确认新密码"
+                autoComplete="new-password"
+                value={repeat}
+                onChange={setRepeat}
+              />
               <div className="col-span-2">
                 {mismatch && repeat && (
                   <p className="danger">两次输入的密码不一致</p>
@@ -770,18 +819,16 @@ function Pair({
                 />
               </label>
             ))}
-          <label>
-            {refreshAsUser
+          <PasswordField
+            key={identity}
+            label={(refreshAsUser
               ? identity ? "普通用户 SSH 私钥口令（可留空）" : "普通用户 SSH 密码"
-              : identity ? "管理员私钥口令（可留空）" : "管理员密码"}
-            {passwordForm && " · " + s.admin}
-            <input
-              type="password"
-              autoComplete="off"
-              value={password}
-              onChange={(e) => pwd(e.target.value)}
-            />
-          </label>
+              : identity ? "管理员私钥口令（可留空）" : "管理员密码") +
+              (passwordForm ? " · " + s.admin : "")}
+            autoComplete="off"
+            value={password}
+            onChange={pwd}
+          />
           <label>
             认证方式
             <button
@@ -870,6 +917,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const [detecting, setDetecting] = useState(false);
   const [scanError, setScanError] = useState("");
   const [followTask, setFollowTask] = useState(false);
+  const [codexUpgradeNote, setCodexUpgradeNote] = useState("");
   const [nodeVersionOpen, setNodeVersionOpen] = useState(false);
   const [nodeVersion, setNodeVersion] = useState("");
   const request = (action: string) => call<string>("manage", { site, action });
@@ -934,8 +982,10 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
       done = true;
     };
   }, [site.id]);
-  const [head, log = ""] = text.split(/^LOG\r?$/m),
-    lines = head.split(/\r?\n/),
+  const logDivider = /^LOG\r?$/m.exec(text);
+  const head = logDivider ? text.slice(0, logDivider.index) : text;
+  const log = logDivider ? text.slice(logDivider.index + logDivider[0].length) : "";
+  const lines = head.split(/\r?\n/),
     web = lines.includes("WEB_ON"),
     browserRunning = lines.includes("BROWSER_RUNNING") || lines.includes("FALKON_RUNNING"),
     lock =
@@ -995,6 +1045,12 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
     lines.find((x) => x.startsWith("ITEM|" + k + "|"))?.split("|") || [];
   const softwareJobsReady = demo || lines.includes("SOFTWARE_JOBS_V2");
   const runtimeReady = demo || lines.includes("NODE_RUNTIME_V1");
+  const codexReady = lines.includes("CODEX_ENTRY_V1");
+  const codexSharedReady = lines.includes("CODEX_SHARED_V1");
+  const codexNpmUpdateReady = demo || lines.includes("CODEX_NPM_UPDATE_V1");
+  const codexEntry = lines.includes("CODEX_TERMINAL_ENTRY");
+  const [, codexOrigin, codexTerminal, codexVersion] =
+    lines.find((line) => line.startsWith("CODEX|"))?.split("|") || [];
   const runtimeRepair = !demo && !lines.includes("NODE_LIBATOMIC_V1") && log.includes("libatomic.so.1");
   const managedCloud = demo || lines.includes("CLOUD_RUNTIME_ACTIVE");
   const desktopReady = lines.includes("RDP_STATE ready");
@@ -1007,12 +1063,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
     .filter((line) => /^(?:BROWSER|FALKON)_LOG\|/.test(line))
     .map((line) => line.slice(line.indexOf("|") + 1))
     .join("\n");
-  const taskLog = [
-    log.trim(),
-    browserLog.trim() ? "浏览器任务\n" + browserLog.trim() : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  const taskLog = (browserRunning && browserLog.trim()) || log.trim() || browserLog.trim();
   const desktopProgress = lines.find((x) => x.startsWith("RDP running "));
   const desktopError = lines.find((x) => x.startsWith("RDP failed "));
   const desktopAvailable = lines.includes("RDP_V1");
@@ -1023,7 +1074,17 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const todo = (Object.keys(catalog) as Tool[]).filter(
     (k) => selected.includes(k) && !installed(k),
   );
-  async function run(action: string, tools: Tool[] = [], version?: string) {
+  function requestCodexUpgrade() {
+    setCodexUpgradeNote("");
+    if (!codexNpmUpdateReady) {
+      setRefreshAsUser(true);
+      showRefresh(true);
+    } else {
+      void run("update", ["codex"]);
+    }
+  }
+  async function run(action: string, tools: (Tool | "codex")[] = [], argument?: string) {
+    const codexUpgrade = action === "update" && tools[0] === "codex";
     if (!runtimeReady && action !== "remove" && tools.some((tool) => tool === "node" || tool === "cloudcli")) {
       setRefreshAsUser(true);
       showRefresh(true);
@@ -1047,7 +1108,9 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
       ["restart", "stop", "remove"].includes(action) &&
       !confirm(
         action === "remove"
-          ? "卸载 " + catalog[tools[0]] + "？将保留配置和项目，可能中断会话。"
+          ? tools[0] === "codex"
+            ? "移除 Bash 的 Codex CLI 入口？CloudCLI 网页仍可使用 Codex，登录和配置会保留。"
+            : "卸载 " + catalog[tools[0]] + "？将保留配置和项目，可能中断会话。"
           : "此操作可能中断当前会话，继续？",
       )
     )
@@ -1055,6 +1118,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
     if (tools.length && !softwareJobsReady) return;
     busy(true);
     error("");
+    if (codexUpgrade) setCodexUpgradeNote("正在提交 Codex CLI 升级任务…");
     try {
       if (["start", "restart", "stop"].includes(action)) {
         webNote(
@@ -1074,9 +1138,9 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
           webNote(fallback + "网页已就绪，请复制地址到浏览器打开。");
         }
       } else {
-        const v = await request(
-          tools.length ? "job " + action + " " + tools.join(" ") + (version ? " " + version : "") : action,
-        );
+        const v = await request(tools.length
+          ? "job " + action + " " + tools.join(" ") + (argument ? " " + argument : "")
+          : action);
         if (action === "env-check" || action === "env-repair") {
           setReport(v);
           return;
@@ -1084,10 +1148,12 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
         if (action === "claude-repair") setClaudeMessage(v);
       }
       if (action === "stop") webNote("已停止");
+      if (codexUpgrade) setCodexUpgradeNote("已提交 Codex CLI 升级任务，进度见下方任务日志。");
       select([]);
       if (tools.length && !demo) setFollowTask(true);
       else await detect();
     } catch (e) {
+      if (codexUpgrade) setCodexUpgradeNote("Codex CLI 升级任务提交失败。");
       if (["start", "stop", "restart"].includes(action))
         webNote(String(e) || "启动请求未完成");
       error(String(e));
@@ -1686,6 +1752,64 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
             </article>
           );
         })}
+        {installed("node") && installed("cloudcli") && (
+          <article>
+            <div className="flex items-center gap-3">
+              <div className="grow">
+                <strong>Codex CLI</strong>
+                <p>
+                  {!codexReady
+                      ? "更新管理脚本后可检测 Codex CLI。"
+                      : codexOrigin === "none"
+                        ? "未检测到可运行的 Codex CLI"
+                        : [
+                            codexVersion ? "版本 " + codexVersion : "版本读取失败",
+                            codexOrigin === "legacy" || codexOrigin === "managed" ? "旧版独立入口" :
+                              codexOrigin === "independent" ? "外部安装" : "CloudCLI 自带",
+                            codexTerminal === "yes" ? "Bash 终端可用" : "Bash 终端不可用",
+                          ].join(" · ")}
+                </p>
+              </div>
+              {text && !codexSharedReady && (
+                <button disabled={lock} onClick={() => {
+                  setRefreshAsUser(true);
+                  showRefresh(true);
+                }}>
+                  用普通账号更新管理脚本
+                </button>
+              )}
+              {codexSharedReady && codexOrigin !== "independent" &&
+                (codexOrigin === "legacy" || codexTerminal !== "yes") && (
+                <button disabled={lock} onClick={() => void run("expose", ["codex"])}>
+                  {codexOrigin === "legacy" ? "切换到共享版" : "补建入口"}
+                </button>
+              )}
+              {codexSharedReady && managedCloud && (
+                <button
+                  disabled={lock || !softwareJobsReady}
+                  onClick={requestCodexUpgrade}
+                >
+                  单独升级 Codex CLI
+                </button>
+              )}
+              {codexSharedReady && codexEntry && (
+                <button disabled={lock} onClick={() => void run("remove", ["codex"])}>
+                  卸载 Bash 入口
+                </button>
+              )}
+            </div>
+            {codexSharedReady && (
+              <p>
+                {!managedCloud ? "请先在 CloudCLI 一栏切换到专用 Node.js。"
+                  : "只通过 npm 更新共用的 Codex CLI，CloudCLI 可继续运行。"}
+              </p>
+            )}
+            {codexOrigin === "independent" && (
+              <p>请用原安装方式升级此版本。</p>
+            )}
+            {codexUpgradeNote && <p role="status">{codexUpgradeNote}</p>}
+          </article>
+        )}
       </section>
       <section>
         <h2>

@@ -5,6 +5,7 @@ const states = ["C", "D"].map((label) => ({
   enabled: false,
   removed: false,
   web: false,
+  codexHidden: false,
   cloudcliPort: null as number | null,
   tools: new Set<string>(label === "C" ? ["gh"] : ["node"]),
   log: "",
@@ -67,7 +68,7 @@ export async function simulate(
     states.splice(states.indexOf(target) + (input.before ? 0 : 1), 0, s);
     return;
   }
-  if (op === "revoke") {
+  if (op === "revoke" || op === "forget-local") {
     s.removed = true;
     return;
   }
@@ -76,7 +77,7 @@ export async function simulate(
     return;
   }
   if (op !== "manage") throw Error("未知操作");
-  const [act, job, ...tools] = (input.action || "").split(" ");
+  const [act, job, ...tools] = (input.action || "").replace(/^(job update codex) restart$/, "$1").split(" ");
   if (act === "status")
     return ["gh", "node", "claude", "cloudcli"]
       .map(
@@ -85,15 +86,30 @@ export async function simulate(
           t +
           (s.tools.has(t) ? "|managed|unknown|演示版本" : "|missing|unknown|"),
       )
-      .concat(s.web ? ["WEB_ON"] : [], ["LOG", s.log])
+      .concat(
+        s.web ? ["WEB_ON"] : [],
+        [
+          "CODEX_ENTRY_V1",
+          "CODEX_SHARED_V1",
+          ...(s.tools.has("cloudcli") && !s.codexHidden ? ["CODEX_TERMINAL_ENTRY"] : []),
+          s.tools.has("cloudcli") ? `CODEX|cloudcli|${s.codexHidden ? "no" : "yes"}|演示版本` : "CODEX|none|no|",
+          "LOG",
+          s.log,
+        ],
+      )
       .join("\n");
   if (act === "job") {
     s.log = tools
       .map((t) => {
+        if (t === "codex") {
+          if (job === "remove") s.codexHidden = true;
+          if (job === "expose") s.codexHidden = false;
+          return "模拟 " + job + " · " + t + " 完成";
+        }
         if (job === "remove") {
           s.tools.delete(t);
           if (t === "cloudcli") s.web = false;
-        } else {
+        } else if (job !== "expose") {
           s.tools.add(t);
         }
         return "模拟 " + job + " · " + t + " 完成";

@@ -14,13 +14,15 @@ runtime="$HOME/.local/share/stone-bridge/runtime"
 active="$runtime/active"
 selected_node="$active/node"
 selected_cloud="$active/cloudcli"
+codex_entry="$runtime/codex-bin/codex"
+codex_entry_disabled="$runtime/codex-entry-disabled"
 cloud_package=lib/node_modules/@cloudcli-ai/cloudcli
 cloud_server=$cloud_package/dist-server/server/index.js
 mkdir -p "$base"
 cd "$base"
 incoming_path=$PATH
 manager_path(){
-  export PATH="$selected_node/bin:$selected_cloud/bin:$HOME/.local/bin:$base/node/bin:$base/bin:$fallback/node/bin:$fallback/bin:$incoming_path"
+  export PATH="$selected_node/bin:$selected_cloud/bin:$HOME/.local/bin:$base/node/bin:$base/bin:$fallback/node/bin:$fallback/bin:$incoming_path:${codex_entry%/*}"
   hash -r
 }
 manager_path
@@ -49,6 +51,8 @@ other="office-bridge" if brand=="stone-bridge" else "stone-bridge"
 for folder in [f".local/share/{other}/bin",f".local/share/{other}/node/bin",f".local/share/{brand}/bin",f".local/share/{brand}/node/bin",".local/bin",".local/share/stone-bridge/runtime/active/cloudcli/bin",".local/share/stone-bridge/runtime/active/node/bin"]:
     path="$HOME/"+folder
     lines.append('case ":$PATH:" in *":'+path+':"*) ;; *) if [ -d "'+path+'" ]; then export PATH="'+path+':$PATH"; fi ;; esac\n')
+path="$HOME/.local/share/stone-bridge/runtime/codex-bin"
+lines.append('case ":$PATH:" in *":'+path+':"*) ;; *) if [ -d "'+path+'" ]; then export PATH="$PATH:'+path+'"; fi ;; esac\n')
 block=begin+"".join(lines).encode()+end
 plan=[]
 for p in targets:
@@ -189,9 +193,9 @@ start(){
     [ -z "$(ss -H -ltn 'sport = :3001')" ] || { echo '3001 已占用' >&2; exit 1; }
     if [[ -f "$selected_cloud/$cloud_server" ]]; then
       [[ -x "$selected_node/bin/node" ]] || { echo '请先安装专用 Node.js' >&2; return 1; }
-      NODE_ENV=production HOST=127.0.0.1 SERVER_PORT=3001 nohup "$selected_node/bin/node" "$selected_cloud/$cloud_server" 8>&- </dev/null >web.log 2>&1 &
+      NODE_ENV=production HOST=127.0.0.1 SERVER_PORT=3001 nohup "$selected_node/bin/node" "$selected_cloud/$cloud_server" 8>&- 9>&- </dev/null >web.log 2>&1 &
     else
-      PATH="$legacy_path" HOST=127.0.0.1 SERVER_PORT=3001 nohup cloudcli start --port 3001 8>&- </dev/null >web.log 2>&1 &
+      PATH="$legacy_path" HOST=127.0.0.1 SERVER_PORT=3001 nohup cloudcli start --port 3001 8>&- 9>&- </dev/null >web.log 2>&1 &
     fi
     echo $! > "$pidfile"
   fi
@@ -233,6 +237,232 @@ rdp_status(){
   echo "RDP_STATE $rdp"
   if [[ $(passwd -S "$(id -un)" 2>/dev/null | awk '{print $2}' || true) != P ]]; then echo RDP_PASSWORD; fi
 }
+run_bundled_codex(){
+  local active="$HOME/.local/share/stone-bridge/runtime/active" cloud node bin
+  if [[ -x "$active/cloudcli/bin/cloudcli" ]]; then
+    cloud="$active/cloudcli/bin/cloudcli"
+    node="$active/node/bin/node"
+  else
+    cloud=$(type -P cloudcli) || { echo '未找到 CloudCLI' >&2; return 1; }
+    node=$(type -P node) || { echo '未找到 CloudCLI 使用的 Node.js' >&2; return 1; }
+  fi
+  bin=$("$node" -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const fromCloud = require("node:module").createRequire(fs.realpathSync(process.argv[1]));
+    const manifest = fromCloud.resolve("@openai/codex/package.json");
+    const cli = require(manifest);
+    if (cli.name !== "@openai/codex" || !cli.bin?.codex) process.exit(1);
+    process.stdout.write(path.resolve(path.dirname(manifest), cli.bin.codex));
+  ' "$cloud") || { echo '未找到 CloudCLI 自带的 Codex CLI' >&2; return 1; }
+  exec "$node" "$bin" "$@"
+}
+
+codex_launcher(){
+  printf '#!/bin/bash\n'
+  declare -f run_bundled_codex
+  printf 'run_bundled_codex "$@"\n'
+}
+
+codex_version(){
+  local output
+  output=$(timeout 7 "$@" --version </dev/null 2>/dev/null) || return 1
+  [[ "$output" =~ ^codex-cli[[:space:]]+([0-9][0-9A-Za-z.+-]*)$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+codex_terminal_report(){
+  cd "$HOME" && timeout 10 env -i HOME="$HOME" USER="$(id -un)" TERM=dumb PATH=/usr/local/bin:/usr/bin:/bin \
+    /bin/bash --noprofile -ic '
+      path=$(type -P codex) || exit 1
+      version=$(timeout 7 "$path" --version 2>/dev/null) || version=""
+      if [[ "$version" =~ ^codex-cli[[:space:]]+([0-9][0-9A-Za-z.+-]*)$ ]]; then
+        version=${BASH_REMATCH[1]}
+      else
+        version=""
+      fi
+      printf "SB_CODEX %s\t%s\n" "$path" "$version"
+    ' </dev/null 2>/dev/null | sed -n 's/^SB_CODEX //p'
+}
+
+managed_codex_entry(){
+  local target
+  target=$(readlink -- "$codex_entry") || return 1
+  [[ "$target" == "$runtime/codex-releases/"install.*/launcher && -x "$codex_entry" ]]
+}
+
+prune_codex_releases(){
+  local release
+  [[ ! -L "$runtime/codex-releases" ]] && ! managed_codex_entry || return 0
+  for release in "$runtime/codex-releases"/install.*; do
+    if [[ -d "$release" && ! -L "$release" && -f "$release/launcher" &&
+          "${release##*/}" =~ ^install\.[A-Za-z0-9]{8}$ ]]; then
+      rm -rf -- "$release" || return 1
+    fi
+  done
+}
+
+install_codex_entry(){
+  local existing version temp
+  IFS=$'\t' read -r existing version < <(codex_terminal_report) || true
+  if [[ -z "$existing" ]]; then existing=$(type -P codex || true); fi
+  if [[ -n "$existing" && ! "$existing" -ef "$codex_entry" ]]; then
+    echo "保留独立 Codex CLI：$existing"
+    return
+  fi
+  [[ ! -L "${codex_entry%/*}" ]] || return 1
+  version=$(codex_version /bin/bash -c "$(codex_launcher)" codex) ||
+    { echo '未能运行 CloudCLI 自带的 Codex CLI' >&2; return 1; }
+  if managed_codex_entry; then
+    temp=$(mktemp "${codex_entry%/*}/.codex.XXXXXXXX") || return 1
+    if ! (codex_launcher > "$temp" && chmod 700 "$temp" && mv -Tf -- "$temp" "$codex_entry"); then
+      rm -f -- "$temp"
+      return 1
+    fi
+  elif [[ -e "$codex_entry" || -L "$codex_entry" ]]; then
+    if [[ -L "$codex_entry" || ! -x "$codex_entry" ]] || ! cmp -s "$codex_entry" <(codex_launcher); then
+      echo 'Codex 入口已有其他文件，已保留' >&2
+      return 1
+    fi
+  else
+    mkdir -p -- "${codex_entry%/*}" || return 1
+    temp=$(mktemp "${codex_entry%/*}/.codex.XXXXXXXX") || return 1
+    if ! (codex_launcher > "$temp" && chmod 700 "$temp" && ln -T -- "$temp" "$codex_entry"); then
+      rm -f -- "$temp"
+      return 1
+    fi
+    rm -f -- "$temp"
+  fi
+  configure_paths || return 1
+  rm -f -- "$codex_entry_disabled" || return 1
+  prune_codex_releases || return 1
+  echo "Codex CLI $version · 已配置普通用户 Bash 入口"
+}
+
+remove_codex_entry(){
+  if [[ ! -L "${codex_entry%/*}" ]] &&
+     { managed_codex_entry || { [[ ! -L "$codex_entry" && -f "$codex_entry" ]] &&
+       cmp -s "$codex_entry" <(codex_launcher); }; }; then
+    rm -- "$codex_entry" || return 1
+    echo '已移除 CloudCLI 的 Codex 终端入口'
+  fi
+}
+
+disable_codex_entry(){
+  touch -- "$codex_entry_disabled"
+  remove_codex_entry
+}
+
+codex_status(){
+  local location origin=none terminal=no version=''
+  echo CODEX_ENTRY_V1
+  echo CODEX_SHARED_V1
+  if managed_codex_entry || { [[ ! -L "$codex_entry" && -f "$codex_entry" ]] &&
+      cmp -s "$codex_entry" <(codex_launcher); }; then
+    echo CODEX_TERMINAL_ENTRY
+  fi
+  IFS=$'\t' read -r location version < <(codex_terminal_report) || true
+  if [[ -n "$version" ]]; then terminal=yes; fi
+  if [[ -z "$location" ]]; then
+    location=$(type -P codex || true)
+  fi
+  if [[ -n "$location" && ! "$location" -ef "$codex_entry" ]]; then
+    origin=independent
+    if [[ -z "$version" ]]; then version=$(codex_version "$location" || true); fi
+  elif managed_codex_entry; then
+    origin=legacy
+    if [[ -z "$version" ]]; then version=$(codex_version "$codex_entry" || true); fi
+  elif [[ -n "$version" ]] || version=$(codex_version /bin/bash -c "$(codex_launcher)" codex); then
+    origin=cloudcli
+  fi
+  printf 'CODEX|%s|%s|%s\n' "$origin" "$terminal" "$version"
+}
+
+exchange_codex_packages(){
+  python3 -I - "$@" <<'PY'
+import ctypes
+import os
+import sys
+
+rename = ctypes.CDLL(None, use_errno=True).renameat2
+rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+if rename(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2):
+    code = ctypes.get_errno()
+    raise OSError(code, os.strerror(code))
+PY
+}
+
+upgrade_codex() (
+  local version current distro node cloud package scope stage candidate arch alias
+  local rollback=false
+  [[ -x "$selected_node/bin/node" && -f "$selected_cloud/$cloud_server" ]] ||
+    { echo '请先在 CloudCLI 一栏切换到专用 Node.js' >&2; return 1; }
+  distro=$(readlink -f -- "$selected_node")
+  node="$distro/bin/node"
+  cloud=$(readlink -f -- "$selected_cloud")
+  package=$("$node" -e '
+    const { realpathSync } = require("node:fs");
+    const { dirname } = require("node:path");
+    const { createRequire } = require("node:module");
+    const fromCloud = createRequire(realpathSync(process.argv[1]));
+    console.log(dirname(realpathSync(fromCloud.resolve("@openai/codex/package.json"))));
+  ' "$cloud/bin/cloudcli")
+  [[ "$package" == "$cloud/lib/node_modules/@openai/codex" ||
+     "$package" == "$cloud/lib/node_modules/"*"/node_modules/@openai/codex" ]] ||
+    { echo 'Codex 依赖位于 CloudCLI 安装目录之外，已取消升级' >&2; return 1; }
+  version=$(node_npm "$distro" view @openai/codex@latest version --registry=https://registry.npmjs.org)
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    { echo '未获取有效的官方版本号' >&2; return 1; }
+  current=$(codex_version /bin/bash -c "$(codex_launcher)" codex || true)
+  if [[ "$current" == "$version" ]]; then
+    echo "共享 Codex CLI 已是最新版本 $version"
+  else
+    scope=${package%/*}
+    stage=$(mktemp -d "$scope/.stone-bridge-update.XXXXXXXX")
+    candidate="$stage/node_modules/@openai/codex"
+    finish_update(){
+      local result=$?
+      if "$rollback"; then
+        if exchange_codex_packages "$package" "$candidate"; then
+          echo '验证失败，已恢复原 Codex CLI' >&2
+        else
+          echo "自动回退失败，原 Codex CLI 保留在 $candidate" >&2
+          exit 1
+        fi
+      fi
+      rm -rf -- "$stage"
+      exit "$result"
+    }
+    trap finish_update EXIT
+    echo "通过 npm 下载 Codex CLI $version"
+    printf '{"private":true}\n' > "$stage/package.json"
+    node_npm "$distro" install --prefix "$stage" --install-strategy=nested --include=optional \
+      --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "@openai/codex@$version"
+    [[ $(codex_version "$node" "$candidate/bin/codex.js") == "$version" ]] ||
+      { echo '下载的 Codex CLI 未通过版本验证，保留原版本' >&2; return 1; }
+    printf '%s\n' "$version" > "$stage/version"
+    exchange_codex_packages "$package" "$candidate"
+    rollback=true
+    validate_shared_codex "$distro" "$cloud" "$version"
+    mv -Tf -- "$stage/version" "$cloud/.stone-bridge-codex-version"
+    rollback=false
+    # The new platform binary is nested. Clear the old hoisted binary once idle.
+    arch=$("$node" -p process.arch)
+    alias="codex-linux-$arch"
+    if [[ "$arch" =~ ^(x64|arm64)$ && -d "$package/node_modules/@openai/$alias" &&
+          -d "$scope/$alias" && ! -L "$scope/$alias" ]] &&
+       command -v pgrep >/dev/null && ! pgrep -u "$(id -u)" -x codex >/dev/null; then
+      rm -rf -- "$scope/$alias" || echo '旧平台二进制暂未清理'
+    fi
+  fi
+  if managed_codex_entry && ! install_codex_entry; then
+    echo '请点击「切换到共享版」以更新旧的 Bash 入口' >&2
+    return 1
+  fi
+  prune_codex_releases || echo '部分旧独立版文件未能清理'
+  echo "共享 Codex CLI $version 已就绪"
+)
+
 status(){
   echo CHROME_V1
   echo PROBE_TRANSPORT_V1
@@ -252,6 +482,7 @@ status(){
   echo CLAUDE_V1
   echo RDP_V1
   echo TASK_STATUS_V1
+  echo CODEX_NPM_UPDATE_V1
   if [ -s env-run ]; then printf "ENV_RUN %s\n" "$(cat env-run)"; fi
   for tool in gh node claude cloudcli; do
     location=$(type -P "$tool" || true)
@@ -277,17 +508,13 @@ status(){
     fi
     printf 'ITEM|%s|%s|%s|%s\n' "$tool" "$source" "$login" "$version"
   done
+  codex_status
   task_status
 }
 task_status(){
   rdp_status
   if systemctl is-active --quiet stone-bridge-browser 2>/dev/null ||
      systemctl is-active --quiet stone-bridge-falkon 2>/dev/null; then echo BROWSER_RUNNING; fi
-  if [[ -r /var/lib/stone-bridge-browser/latest.log ]]; then
-    tail -80 /var/lib/stone-bridge-browser/latest.log | sed 's/^/BROWSER_LOG|/'
-  elif [[ -r /var/lib/stone-bridge-falkon/latest.log ]]; then
-    tail -80 /var/lib/stone-bridge-falkon/latest.log | sed 's/^/BROWSER_LOG|/'
-  fi
   if running; then echo WEB_ON; fi
   if ! flock -n lock true; then echo BUSY; fi
   if [[ -f "$runtime/lock" ]] && ! flock -n "$runtime/lock" true; then echo BUSY; fi
@@ -296,8 +523,33 @@ task_status(){
       /^BEGIN / {delete failure[$2]}
       /^FAILED / && action {failure[$2]=action}
       END {for (tool in failure) print "JOB_FAILED|" tool "|" failure[tool]}' task.log
+  fi
+  latest_task_log task.log /var/lib/stone-bridge-browser/latest.log \
+    /var/lib/stone-bridge-falkon/latest.log "/var/lib/stone-bridge-rdp/$(id -un).log"
+}
+
+latest_task_log(){
+  local file started first newest='' newest_started=''
+  for file in "$@"; do
+    [[ -r "$file" && -s "$file" ]] || continue
+    started=$(TZ=UTC0 stat -c %w -- "$file") || continue
+    if [[ "$started" == '-' ]]; then
+      IFS= read -r first < "$file" || true
+      if [[ "$first" =~ ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}([+-][0-9]{2}:[0-9]{2}|Z)) ]]; then
+        started=$(date -u -d "${BASH_REMATCH[1]}" '+%F %T.%N %z' 2>/dev/null || true)
+      else
+        started=''
+      fi
+      if [[ -z "$started" ]]; then started=$(TZ=UTC0 stat -c %y -- "$file") || continue; fi
+    fi
+    if [[ "$started" > "$newest_started" ]]; then
+      newest=$file
+      newest_started=$started
+    fi
+  done
+  if [[ -n "$newest" ]]; then
     echo LOG
-    tail -200 task.log
+    tail -200 -- "$newest"
   fi
 }
 install_location(){
@@ -439,10 +691,22 @@ cloud_version(){
 }
 
 stage_cloudcli(){
-  local distro=$1 stage=$2 version=$3 testroot="$2/.startup-check" testport pid attempt
+  local distro=$1 stage=$2 version=$3 codex_override=${4:-} testroot="$2/.startup-check" testport pid attempt
   echo "使用 $distro/bin/node 安装 CloudCLI $version"
-  npm_config_allow_scripts='@cloudcli-ai/cloudcli,bcrypt,better-sqlite3,node-pty' \
+  local npm_config_allow_scripts='@cloudcli-ai/cloudcli,bcrypt,better-sqlite3,node-pty'
+  export npm_config_allow_scripts
+  if [[ -n "$codex_override" ]]; then
+    [[ "$codex_override" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    mkdir -p -- "$stage/lib" "$stage/bin"
+    printf '{"private":true,"dependencies":{"@cloudcli-ai/cloudcli":"%s"},"overrides":{"@openai/codex":"%s"}}\n' \
+      "$version" "$codex_override" > "$stage/lib/package.json"
+    node_npm "$distro" install --prefix "$stage/lib" --omit=dev --engine-strict --no-audit --no-fund
+    ln -s -- ../lib/node_modules/.bin/cloudcli "$stage/bin/cloudcli"
+    validate_shared_codex "$distro" "$stage" "$codex_override"
+    printf '%s\n' "$codex_override" > "$stage/.stone-bridge-codex-version"
+  else
     node_npm "$distro" install -g --prefix "$stage" --engine-strict --no-audit --no-fund "@cloudcli-ai/cloudcli@$version"
+  fi
   test -f "$stage/$cloud_server"
   echo "CloudCLI $(cloud_version "$stage") · 验证启动"
   mkdir -p "$testroot/home"
@@ -468,23 +732,94 @@ stage_cloudcli(){
   rm -rf -- "$testroot"
 }
 
+validate_shared_codex(){
+  local cloud=$2 version=$3 node="$1/bin/node" launcher testhome
+  local provider="$cloud/$cloud_package/dist-server/server/modules/providers/list/codex/codex-cli.js"
+  testhome=$(mktemp -d "$cloud/.codex-check.XXXXXXXX") || return 1
+  launcher=$(HOME="$testhome" CODEX_HOME="$testhome" "$node" --input-type=module -e '
+    import { spawn } from "node:child_process";
+    import { createRequire } from "node:module";
+    import { existsSync, realpathSync } from "node:fs";
+    import { dirname, resolve } from "node:path";
+    import { createInterface } from "node:readline";
+    import { pathToFileURL } from "node:url";
+    const fromCloud = createRequire(realpathSync(process.argv[1]));
+    const manifest = fromCloud.resolve("@openai/codex/package.json");
+    const pkg = fromCloud(manifest);
+    const launcher = resolve(dirname(manifest), pkg.bin.codex);
+    // The SDK only exports an ESM entry. Anchor CommonJS resolution at its real package.
+    const sdkManifest = fromCloud.resolve.paths("@openai/codex-sdk")
+      .map(folder => resolve(folder, "@openai/codex-sdk/package.json")).find(existsSync);
+    const sdk = createRequire(realpathSync(sdkManifest));
+    const { resolveCodexCli, createCodexProcessEnv } = await import(pathToFileURL(process.argv[2]));
+    const provider = resolveCodexCli({ PATH: "" });
+    if (pkg.version !== process.argv[3] || sdk.resolve("@openai/codex/package.json") !== manifest ||
+        provider?.source !== "bundled" || realpathSync(provider.commandArgs[0]) !== realpathSync(launcher)) {
+      throw Error("CloudCLI, SDK and terminal must resolve the same Codex package");
+    }
+    const backend = spawn(provider.command, [...provider.commandArgs, "app-server"], {
+      cwd: process.env.HOME, env: createCodexProcessEnv(provider), stdio: ["pipe", "pipe", "ignore"],
+    });
+    const reply = createInterface({ input: backend.stdout });
+    try {
+      await new Promise((accept, reject) => {
+        const deadline = setTimeout(() => reject(Error("Codex app-server initialize timed out")), 8000);
+        const finish = error => { clearTimeout(deadline); error ? reject(error) : accept(); };
+        backend.on("error", finish);
+        backend.stdin.on("error", finish);
+        backend.on("exit", () => finish(Error("Codex app-server exited before initialization")));
+        reply.on("line", line => {
+          let message;
+          try { message = JSON.parse(line); } catch { return; }
+          if (message.id === 1) finish(message.result ? null : Error("Codex app-server initialization failed"));
+        });
+        backend.stdin.write(JSON.stringify({
+          id: 1, method: "initialize", params: { clientInfo: { name: "stone-bridge", version: "0.1.0" } },
+        }) + "\n");
+      });
+    } finally {
+      reply.close();
+      backend.kill();
+    }
+    process.stdout.write(launcher);
+  ' "$cloud/bin/cloudcli" "$provider" "$version") || return 1
+  [[ $(codex_version "$node" "$launcher") == "$version" ]] || return 1
+  rm -rf -- "$testhome"
+  echo "已验证 CloudCLI 与 Bash 共用 Codex CLI $version"
+}
+
 publish_runtime(){
   local stage=$1 node=$2 cloud=$3 selection
   if [[ -e "$active" && ! -L "$active" ]]; then echo '运行时选择路径不是链接，未修改' >&2; return 1; fi
-  selection=$(mktemp -d "$runtime/selections/local.XXXXXXXX")
-  if [[ -n "$node" ]]; then ln -s -- "$node" "$selection/node"; fi
-  if [[ -n "$cloud" ]]; then ln -s -- "$cloud" "$selection/cloudcli"; fi
-  ln -s -- "$selection" "$stage/selection"
+  selection=$(mktemp -d "$runtime/selections/local.XXXXXXXX") || return 1
+  if [[ -n "$node" ]]; then ln -s -- "$node" "$selection/node" || return 1; fi
+  if [[ -n "$cloud" ]]; then ln -s -- "$cloud" "$selection/cloudcli" || return 1; fi
+  ln -sfT -- "$selection" "$stage/selection" || return 1
   mv -Tf -- "$stage/selection" "$active"
 }
 
+prune_cloud_releases(){
+  local release
+  [[ ! -L "$runtime/cloudcli" ]] || return 1
+  for release in "$runtime/cloudcli"/install.*; do
+    if [[ -d "$release" && ! -L "$release" && ! "$selected_cloud" -ef "$release" &&
+          "${release##*/}" =~ ^install\.[A-Za-z0-9]{8}$ &&
+          -f "$release/$cloud_server" ]]; then
+      rm -rf -- "$release" || return 1
+    fi
+  done
+}
+
 runtime_job() (
-  local action=$1 tool=$2 requested=${3:-} stage distro='' cloud='' version arch choice install_root
+  local action=$1 tool=$2 requested=${3:-} stage distro='' cloud='' version arch choice install_root codex_override=''
   mkdir -p "$runtime/nodes" "$runtime/cloudcli" "$runtime/selections"
   stage=$(mktemp -d "$runtime/.work.XXXXXXXX")
   trap 'rm -rf -- "$stage"' EXIT
   if [[ -x "$selected_node/bin/node" ]]; then distro=$(readlink -f -- "$selected_node"); fi
   if [[ -f "$selected_cloud/$cloud_server" ]]; then cloud=$(readlink -f -- "$selected_cloud"); fi
+  if [[ -r "$selected_cloud/.stone-bridge-codex-version" ]]; then
+    read -r codex_override < "$selected_cloud/.stone-bridge-codex-version"
+  fi
   if running && [[ "$tool" == cloudcli || -n "$cloud" ]]; then
     echo '请先在管理页面停止 CloudCLI，再切换 Node.js 或更新软件' >&2
     return 1
@@ -519,6 +854,7 @@ print(next(entry["version"] for entry in versions if major != "26" or entry.get(
   else
     if [[ "$action" == remove ]]; then
       publish_runtime "$stage" "$distro" ''
+      remove_codex_entry
       return
     fi
     [[ -n "$distro" ]] || { echo '请先安装或选择专用 Node.js'; return 1; }
@@ -531,13 +867,19 @@ print(next(entry["version"] for entry in versions if major != "26" or entry.get(
   fi
   if [[ -n "$version" ]]; then
     [[ "$version" == latest || "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'CloudCLI 版本不受支持'; return 1; }
-    stage_cloudcli "$distro" "$stage/cloudcli" "$version"
+    stage_cloudcli "$distro" "$stage/cloudcli" "$version" "$codex_override"
     cloud=$(mktemp -d "$runtime/cloudcli/install.XXXXXXXX")
     mv -T -- "$stage/cloudcli" "$cloud"
   fi
   publish_runtime "$stage" "$distro" "$cloud"
+  if [[ -n "$cloud" ]]; then
+    prune_cloud_releases || echo '部分旧 CloudCLI 安装目录未能清理'
+  fi
   manager_path
   configure_paths
+  if [[ -n "$cloud" && ! -e "$codex_entry_disabled" ]] && ! install_codex_entry; then
+    echo 'CloudCLI 已可用，Codex 终端入口未就绪，可在软件目录重试'
+  fi
   echo "运行时已启用：$("$selected_node/bin/node" --version)"
   if [[ -n "$cloud" ]]; then echo "CloudCLI $(cloud_version "$cloud")"; fi
   check_environment "$tool"
@@ -572,7 +914,7 @@ remove_tool(){
 
       unlink node;;
     gh) rm -f bin/gh;;
-    cloudcli) stop; npm uninstall -g --prefix "$base" @cloudcli-ai/cloudcli;;
+    cloudcli) stop; npm uninstall -g --prefix "$base" @cloudcli-ai/cloudcli; remove_codex_entry;;
     claude)
       if [[ ${2:-} == native ]]; then
         target=$(readlink -f -- "$HOME/.local/bin/claude")
@@ -591,6 +933,14 @@ remove_tool(){
 }
 software_job(){
   local action=$1 tool=$2 requested=${3:-} path root
+  if [[ "$action" == expose ]]; then
+    install_codex_entry
+    return
+  fi
+  if [[ "$tool" == codex ]]; then
+    if [[ "$action" == remove ]]; then disable_codex_entry; else upgrade_codex "$requested"; fi
+    return
+  fi
   path=$(type -P "$tool" || true)
   root=$(install_location "$tool" "$path")
   if [[ "$tool" == node && "$action" != remove || "$root" == runtime ||
@@ -748,20 +1098,29 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
     case "${args[1]:-}" in
       install|update|remove)
         (( ${#args[@]} >= 3 )) || exit 2
-        for t in "${args[@]:2}"; do [[ $t =~ ^(gh|node|claude|cloudcli)$ ]] || exit 2; done
-        tools=("${args[@]:2}");;
+        if [[ "${args[*]}" == 'job update codex restart' ]]; then
+          tools=(codex); requested=restart
+        elif [[ "${args[*]}" == 'job update codex' || "${args[*]}" == 'job remove codex' ]]; then
+          tools=(codex)
+        else
+          for t in "${args[@]:2}"; do [[ $t =~ ^(gh|node|claude|cloudcli)$ ]] || exit 2; done
+          tools=("${args[@]:2}")
+        fi;;
       select)
         [[ ${#args[@]} == 4 && ${args[2]} == node ]] && valid_node_version "${args[3]}" || exit 2
         tools=(node); requested=${args[3]};;
       migrate)
         [[ ${#args[@]} == 3 && ${args[2]} == cloudcli ]] || exit 2
         tools=(cloudcli);;
+      expose)
+        [[ ${#args[@]} == 3 && ${args[2]} == codex ]] || exit 2
+        tools=(codex);;
       *) exit 2;;
     esac
     exec 9>lock
     flock -n 9 || { echo '已有任务执行中' >&2; exit 1; }
     for t in "${tools[@]}"; do
-      if [[ "$t" == node || "$t" == cloudcli ]]; then lock_runtime; break; fi
+      if [[ "$t" == node || "$t" == cloudcli || "$t" == codex ]]; then lock_runtime; break; fi
     done
     mkdir -p software-logs
     job_log=$(mktemp "software-logs/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.log")
@@ -772,7 +1131,7 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
       for t in "${tools[@]}"; do
         echo "ACTION ${args[1]}"
         echo "BEGIN $t"
-        if [[ -n "$requested" ]]; then echo "指定版本 $requested"; fi
+        if [[ "${args[1]}" == select ]]; then echo "指定版本 $requested"; fi
         set +e
         ( set -e; software_job "${args[1]}" "$t" "$requested" )
         result=$?

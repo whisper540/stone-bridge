@@ -95,6 +95,39 @@ fn revoking_offline_removes_only_one_local_grant() {
         .is_err());
     c.dispatch("all", Input::default()).unwrap();
     assert!(c.sites().unwrap().iter().all(|s| !s.enabled));
+    for (position, site) in rows.iter().enumerate() {
+        c.db().unwrap()
+            .execute(
+                "INSERT INTO site_order VALUES (?1, ?2)",
+                rusqlite::params![site.id, position as i64],
+            )
+            .unwrap();
+        c.db().unwrap()
+            .execute(
+                "INSERT INTO software_cache VALUES (?1, 'status', 1)",
+                [&site.id],
+            )
+            .unwrap();
+    }
+    c.dispatch(
+        "forget-local",
+        Input {
+            site: rows[0].clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let remaining = c.sites().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, rows[1].id);
+    assert!(!c.dir(&rows[0]).exists());
+    assert!(c.dir(&rows[1]).is_dir());
+    for table in ["site_order", "software_cache"] {
+        let id: String = c.db().unwrap()
+            .query_row(&format!("SELECT id FROM {table}"), [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(id, rows[1].id);
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

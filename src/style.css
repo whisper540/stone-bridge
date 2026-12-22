@@ -102,6 +102,15 @@ aside button:hover,
 .chosen {
   background: #27574e;
 }
+.sidebar-nav > svg {
+  flex: 0 0 16px;
+}
+.sidebar-nav > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .primary {
   background: #116b55;
   color: white;
@@ -222,6 +231,30 @@ input:not([type="checkbox"]) {
   border-radius: 7px;
   width: 100%;
   display: block;
+}
+.password-input {
+  position: relative;
+}
+.password-input input:not([type="checkbox"]) {
+  padding-inline-end: 42px;
+}
+.password-input input::-ms-reveal {
+  display: none;
+}
+.password-toggle {
+  position: absolute;
+  inset-block: 2px;
+  inset-inline-end: 2px;
+  width: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #315c53;
+}
+.password-toggle:focus-visible {
+  outline: 2px solid #11775f;
+  outline-offset: -2px;
 }
 .overlay {
   position: fixed;

@@ -8,6 +8,7 @@ export HOME="$work/home"
 base="$HOME/.local/share/stone-bridge"
 fallback="$HOME/.local/share/office-bridge"
 runtime="$base/runtime"
+codex_entry_disabled="$runtime/codex-entry-disabled"
 active="$runtime/active"
 selected_node="$active/node"
 selected_cloud="$active/cloudcli"
@@ -16,6 +17,8 @@ cloud_server=$cloud_package/dist-server/server/index.js
 mkdir -p "$base" "$work/releases"
 manager_path(){ :; }
 configure_paths(){ :; }
+install_codex_entry(){ :; }
+remove_codex_entry(){ :; }
 check_environment(){ :; }
 cat(){ if [[ "$*" == /proc/sys/kernel/random/uuid ]]; then echo fixture; else command cat "$@"; fi; }
 running(){ return 1; }

@@ -12,9 +12,13 @@ set -euo pipefail
 user=$1
 state=/var/lib/stone-bridge-rdp
 install -d -m 755 "$state"
+log=$(mktemp "$state/desktop.XXXXXXXX")
+chmod 644 "$log"
+mv -Tf -- "$log" "$state/$user.log"
+exec >"$state/$user.log" 2>&1
 report(){ printf '%s\n' "$*" > "$state/$user.tmp"; chmod 644 "$state/$user.tmp"; mv -fT "$state/$user.tmp" "$state/$user"; }
-step(){ phase=$1; report "running $phase"; }
-trap 'rc=$?; if ((rc)); then report "failed $phase"; fi' EXIT
+step(){ phase=$1; report "running $phase"; printf '%s · %s\n' "$(date -Is)" "$phase"; }
+trap 'rc=$?; if ((rc)); then report "failed $phase"; fi; printf "退出状态 %s · %s\n" "$rc" "$(date -Is)"' EXIT
 step '检查已有桌面和端口'
 if [[ -n $(ss -H -ltn 'sport = :3389') ]] && ! systemctl is-active --quiet xrdp; then
   phase='3389 已被其他服务占用'; exit 1

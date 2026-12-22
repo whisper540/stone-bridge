@@ -834,6 +834,24 @@ impl Core {
         }
         Ok(())
     }
+    fn remove_local_site(&self, s: &Site, dir: &Path) -> Res<()> {
+        match vault(&s.id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(error) => return Err(error.into()),
+        }
+        match fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM sites WHERE id=?1", [&s.id])?;
+        tx.execute("DELETE FROM software_cache WHERE id=?1", [&s.id])?;
+        tx.execute("DELETE FROM site_order WHERE id=?1", [&s.id])?;
+        tx.commit()?;
+        Ok(())
+    }
     fn dispatch(&self, op: &str, input: Input) -> Res<Value> {
         if op == "list" {
             let mut rows = vec![];
@@ -880,14 +898,20 @@ impl Core {
             .into_iter()
             .find(|s| s.id == input.site.id)
             .ok_or("找不到服务器")?;
-        validate(&s)?;
+        if op == "forget-local" {
+            if !checked(&s.id) {
+                return Err("服务器本地标识无效".into());
+            }
+        } else {
+            validate(&s)?;
+        }
         if op == "hardware-live" {
             if s.revoked || !s.enabled || !l.verified || !l.alive() || l.replies.is_none() {
                 return Ok(Value::Null);
             }
             return self.remote_on_shared_link(&mut l, "hardware-status").map(|out| json!(out));
         }
-        if s.revoked && !matches!(op, "stop" | "revoke") {
+        if s.revoked && !matches!(op, "stop" | "revoke" | "forget-local") {
             return Err("已撤销，请完成云端清理".into());
         }
         match op {
@@ -941,31 +965,42 @@ impl Core {
                 l.awaiting_probe_update = false;
                 l.message = "正在建立反向隧道".into();
             }
-            "stop" | "revoke" => {
+            "stop" => {
                 s.enabled = false;
-                if op == "revoke" {
-                    s.revoked = true;
-                    s.public.clear();
-                }
                 self.save(&s)?;
                 self.clear(&s, &mut l)?;
                 link.verified.store(false, Ordering::Relaxed);
-                if s.revoked && op == "revoke" {
-                    l.web = None;
-                    let dir = self.dir(&s);
-                    restore_key(&dir, &s.id)?;
-                    let result = self.remote(&s, "revoke");
-                    fs::remove_file(dir.join("client"))?;
-                    result.map_err(|e| format!("本机已停用，云端清理待重试 {e}"))?;
-                    vault(&s.id)?.delete_credential()?;
-                    let mut db = self.db()?;
-                    let tx = db.transaction()?;
-                    tx.execute("DELETE FROM sites WHERE id=?1", [&s.id])?;
-                    tx.execute("DELETE FROM software_cache WHERE id=?1", [&s.id])?;
-                    tx.execute("DELETE FROM site_order WHERE id=?1", [&s.id])?;
-                    tx.commit()?;
-                    fs::remove_dir_all(dir)?;
+            }
+            "revoke" | "forget-local" => {
+                let dir = self.dir(&s);
+                match fs::symlink_metadata(&dir) {
+                    Ok(metadata) => {
+                        let expected = self.root.canonicalize()?.join(&s.id);
+                        if !metadata.is_dir() || dir.canonicalize()? != expected {
+                            return Err("服务器本地配置目录异常，已保留".into());
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
+                s.enabled = false;
+                s.revoked = true;
+                s.public.clear();
+                self.save(&s)?;
+                l.web = None;
+                self.clear(&s, &mut l)?;
+                link.verified.store(false, Ordering::Relaxed);
+                link.shared.store(false, Ordering::Relaxed);
+                if op == "revoke" {
+                    let result = (|| -> Res<()> {
+                        restore_key(&dir, &s.id)?;
+                        let _temporary_key = TemporaryKey(dir.join("client"));
+                        self.remote(&s, "revoke")?;
+                        Ok(())
+                    })();
+                    result.map_err(|e| format!("本机已停用，云端清理未完成。可以重试或仅从本机移除。{e}"))?;
+                }
+                self.remove_local_site(&s, &dir)?;
             }
             "software-cache" => {
                 let cached = self.db()?;
@@ -1013,6 +1048,10 @@ impl Core {
                         .all(|v| matches!(*v, "gh" | "node" | "claude" | "cloudcli")))
                     && !matches!(args.as_slice(), ["job", "select", "node", version] if valid_node_release(version))
                     && args.as_slice() != ["job", "migrate", "cloudcli"]
+                    && args.as_slice() != ["job", "expose", "codex"]
+                    && args.as_slice() != ["job", "update", "codex"]
+                    && args.as_slice() != ["job", "update", "codex", "restart"]
+                    && args.as_slice() != ["job", "remove", "codex"]
                 {
                     return Err("不支持的操作".into());
                 }
