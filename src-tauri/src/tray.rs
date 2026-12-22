@@ -77,7 +77,7 @@ pub fn setup(app: &App, core: Arc<Core>) -> tauri::Result<()> {
                 let states: Vec<_> = sites
                     .iter()
                     .map(|site| {
-                        let (verified, _) = core.link_status(site);
+                        let (verified, _, _) = core.link_status(site);
                         if verified {
                             ([31, 176, 100], "已连接")
                         } else if site.enabled {

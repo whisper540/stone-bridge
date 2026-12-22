@@ -1,4 +1,41 @@
 use super::*;
+
+#[test]
+fn live_hardware_skips_unavailable_or_busy_tunnel() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&root).unwrap();
+    let core = Core {
+        root: root.clone(),
+        bin: root.clone(),
+        user: "office".into(),
+        standard: true,
+        links: Default::default(),
+    };
+    core.init_db().unwrap();
+    let mut site = Site {
+        id: "test".into(),
+        host: "example.invalid".into(),
+        user: "office".into(),
+        admin: "root".into(),
+        port: 22,
+        remote: 2222,
+        ..Default::default()
+    };
+    let read = |site: &Site| {
+        core.dispatch("hardware-live", Input { site: site.clone(), ..Default::default() })
+    };
+    core.save(&site).unwrap();
+    assert_eq!(read(&site).unwrap(), Value::Null);
+    site.enabled = true;
+    core.save(&site).unwrap();
+    assert_eq!(read(&site).unwrap(), Value::Null);
+    let link = core.link(&site.id);
+    let busy = link.lock().unwrap();
+    assert_eq!(read(&site).unwrap(), Value::Null);
+    drop(busy);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn revoking_offline_removes_only_one_local_grant() {
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

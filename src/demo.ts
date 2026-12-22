@@ -31,6 +31,7 @@ export async function simulate(
             revoked: false,
           },
           verified: s.enabled,
+          shared: s.enabled,
           message: s.enabled ? "模拟连接已建立" : "模拟连接已断开",
           command: "示例 · " + s.label + "（无实际命令）",
         })),
@@ -41,6 +42,17 @@ export async function simulate(
   }
   const s = states.find((x) => x.id === input.site?.id);
   if (!s) throw Error("体验模式不支持真实配对");
+  if (op === "hardware-status" || op === "hardware-live") {
+    if (op === "hardware-live" && !s.enabled) return null;
+    return [
+      "HARDWARE_STATUS_V1",
+      `HOST\tdemo-${s.label.toLowerCase()}\tLinux 6.8`,
+      "CPU\tAMD EPYC\tx86_64\t4",
+      "CPU_USAGE\t32.5",
+      "MEMORY\t8388608\t5242880",
+      "DISK\t104857600\t46284800\t54476800\t/dev/vda1\t/",
+    ].join("\n");
+  }
   if (op === "move-site") {
     const target = states.find((x) => !x.removed && x.id === input.target_id);
     if (s.removed || !target) throw Error("找不到要排序的服务器");

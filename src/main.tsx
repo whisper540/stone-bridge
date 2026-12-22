@@ -1,5 +1,6 @@
 import { demo, simulate } from "./demo";
 import { AppUpdate } from "./AppUpdate";
+import { ServerHardware } from "./ServerHardware";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
@@ -34,7 +35,7 @@ const blank = {
   revoked: false,
 };
 type Site = typeof blank;
-type Row = { site: Site; message: string; verified: boolean; command: string };
+type Row = { site: Site; message: string; verified: boolean; shared: boolean; command: string };
 type Data = { user: string; standard: boolean; ready: boolean; sites: Row[] };
 function isDropBefore(event: React.DragEvent<HTMLElement>) {
   const bounds = event.currentTarget.getBoundingClientRect();
@@ -174,7 +175,7 @@ function App() {
           </div>
         )}
         {row ? (
-          <Manage key={row.site.id} site={row.site} back={() => go("")} />
+          <Manage key={row.site.id} site={row.site} shared={row.shared} back={() => go("")} />
         ) : (
           <>
             <header>
@@ -843,7 +844,9 @@ const catalog = {
 };
 type Tool = keyof typeof catalog;
 type SoftwareReport = { report: string; checkedAt: number };
-function Manage({ site, back }: { site: Site; back: () => void }) {
+const readHardware = (id: string, liveOnly: boolean) =>
+  call<string | null>(liveOnly ? "hardware-live" : "hardware-status", { site: { id } });
+function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () => void }) {
   const [text, update] = useState(""),
     [selected, select] = useState<Tool[]>([]),
     [err, error] = useState(""),
@@ -1102,6 +1105,15 @@ function Manage({ site, back }: { site: Site; back: () => void }) {
         </button>
       </header>
       {err && <div className="warning">{err}</div>}
+      <ServerHardware
+        siteId={site.id}
+        shared={shared}
+        read={readHardware}
+        updateManager={() => {
+          setRefreshAsUser(true);
+          showRefresh(true);
+        }}
+      />
       {!demo && (
         <section>
           <header>

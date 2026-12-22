@@ -33,6 +33,7 @@ type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 static EXITING: AtomicBool = AtomicBool::new(false);
 const PROBE_UPDATE_REQUIRED: &str =
     "等待更新管理脚本。请在管理页验证管理员身份，更新后将自动重连。";
+const HARDWARE_UPDATE_REQUIRED: &str = "HARDWARE_MANAGER_UPDATE_REQUIRED";
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Site {
@@ -118,6 +119,7 @@ struct Core {
 struct LinkSlot {
     state: Mutex<Link>,
     verified: AtomicBool,
+    shared: AtomicBool,
 }
 impl std::ops::Deref for LinkSlot {
     type Target = Mutex<Link>;
@@ -563,12 +565,32 @@ impl Core {
         Ok(c)
     }
     fn remote(&self, s: &Site, action: &str) -> Res<String> {
-        run(self.ssh(s)?.args([&s.host, action]))
+        let mut ssh = self.ssh(s)?;
+        ssh.args([&s.host, action]);
+        if action == "hardware-status" {
+            let out = ssh.stdin(Stdio::null()).output()?;
+            return match out.status.code() {
+                Some(0) => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
+                Some(126) => Err(HARDWARE_UPDATE_REQUIRED.into()),
+                _ => {
+                    let error = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    if error.is_empty() {
+                        Err(format!("读取服务器状态失败（{}）", out.status).into())
+                    } else {
+                        Err(error.into())
+                    }
+                }
+            };
+        }
+        run(&mut ssh)
     }
     fn remote_on_link(&self, s: &Site, link: &mut Link, action: &str) -> Res<String> {
         if !link.alive() || link.replies.is_none() {
             return self.remote(s, action);
         }
+        self.remote_on_shared_link(link, action)
+    }
+    fn remote_on_shared_link(&self, link: &mut Link, action: &str) -> Res<String> {
         let response: Res<(i32, String)> = (|| {
             let input = link
                 .tunnel
@@ -596,6 +618,7 @@ impl Core {
         })();
         match response {
             Ok((0, output)) => Ok(output),
+            Ok((126, _)) if action == "hardware-status" => Err(HARDWARE_UPDATE_REQUIRED.into()),
             Ok((code, output)) if output.is_empty() => {
                 Err(format!("云端操作失败（{code}）").into())
             }
@@ -766,17 +789,17 @@ fn restore_key(dir: &Path, id: &str) -> Res<()> {
 }
 
 impl Core {
-    fn link_status(&self, s: &Site) -> (bool, String) {
+    fn link_status(&self, s: &Site) -> (bool, String, bool) {
         let link = self.link(&s.id);
         let status = if let Ok(mut l) = link.try_lock() {
             let verified = s.enabled && !s.revoked && l.verified && l.alive();
+            let shared = verified && l.replies.is_some();
+            link.shared.store(shared, Ordering::Relaxed);
             link.verified.store(verified, Ordering::Relaxed);
-            (verified, l.message.clone())
+            (verified, l.message.clone(), shared)
         } else {
-            (
-                s.enabled && !s.revoked && link.verified.load(Ordering::Relaxed),
-                "处理中…".into(),
-            )
+            let verified = s.enabled && !s.revoked && link.verified.load(Ordering::Relaxed);
+            (verified, "处理中…".into(), verified && link.shared.load(Ordering::Relaxed))
         };
         status
     }
@@ -793,9 +816,9 @@ impl Core {
                 l.retry = Some(Instant::now() + Duration::from_secs(15));
             }
         }
-        self.link(&s.id)
-            .verified
-            .store(l.verified, Ordering::Relaxed);
+        let link = self.link(&s.id);
+        link.shared.store(l.verified && l.replies.is_some(), Ordering::Relaxed);
+        link.verified.store(l.verified, Ordering::Relaxed);
     }
     fn clear(&self, s: &Site, l: &mut Link) -> Res<()> {
         l.stop();
@@ -812,8 +835,8 @@ impl Core {
         if op == "list" {
             let mut rows = vec![];
             for s in self.sites()? {
-                let (verified, message) = self.link_status(&s);
-                rows.push(json!({"site":s,"message":message,"verified":verified,"command":s.login_command()}));
+                let (verified, message, shared) = self.link_status(&s);
+                rows.push(json!({"site":s,"message":message,"verified":verified,"shared":shared,"command":s.login_command()}));
             }
             return Ok(
                 json!({"sites":rows,"user":self.user,"standard":self.standard&&checked(&self.user),"ready":(["ssh","sshd","ssh-keygen"].iter().all(|n|self.tool(n).is_file()))}),
@@ -843,13 +866,24 @@ impl Core {
             return Ok(Value::Null);
         }
         let link = self.link(&input.site.id);
-        let mut l = link.lock().unwrap();
+        let mut l = if op == "hardware-live" {
+            let Ok(state) = link.try_lock() else { return Ok(Value::Null) };
+            state
+        } else {
+            link.lock().unwrap()
+        };
         let mut s = self
             .sites()?
             .into_iter()
             .find(|s| s.id == input.site.id)
             .ok_or("找不到服务器")?;
         validate(&s)?;
+        if op == "hardware-live" {
+            if s.revoked || !s.enabled || !l.verified || !l.alive() || l.replies.is_none() {
+                return Ok(Value::Null);
+            }
+            return self.remote_on_shared_link(&mut l, "hardware-status").map(|out| json!(out));
+        }
         if s.revoked && !matches!(op, "stop" | "revoke") {
             return Err("已撤销，请完成云端清理".into());
         }
@@ -942,8 +976,12 @@ impl Core {
                     None => Value::Null,
                 });
             }
-            "manage" => {
-                let a = input.action.as_str();
+            "manage" | "hardware-status" => {
+                let a = if op == "hardware-status" {
+                    "hardware-status"
+                } else {
+                    input.action.as_str()
+                };
                 let args = a.split_whitespace().collect::<Vec<_>>();
                 if !matches!(
                     a,
@@ -952,6 +990,7 @@ impl Core {
                         | "restart"
                         | "status"
                         | "task-status"
+                        | "hardware-status"
                         | "env-check"
                         | "env-repair"
                         | "claude-repair"
@@ -972,6 +1011,9 @@ impl Core {
                 }
                 let _temporary_key = (!l.alive()).then(|| TemporaryKey(key));
                 let out = self.remote_on_link(&s, &mut l, a)?;
+                if a == "hardware-status" {
+                    return Ok(json!(out));
+                }
                 if a == "status" {
                     let report = out
                         .split("\nLOG\n")

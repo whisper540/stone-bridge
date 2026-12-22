@@ -624,7 +624,7 @@ bridge_session(){
   echo SB_SESSION_V1
   while IFS= read -r action; do
     case "$action" in
-      probe|probe-sftp|probe-transport|status|task-status|env-check|env-repair|claude-repair|start|stop|restart|job\ *|rename-alias\ *) ;;
+      probe|probe-sftp|probe-transport|status|task-status|hardware-status|env-check|env-repair|claude-repair|start|stop|restart|job\ *|rename-alias\ *) ;;
       *) printf 'SB_RESULT 126 \n'; continue;;
     esac
     if [[ ${#action} -gt 160 ]]; then printf 'SB_RESULT 126 \n'; continue; fi
@@ -637,6 +637,37 @@ bridge_session(){
   rm -f -- "$output"
   trap - EXIT
 }
+hardware_status() (
+  export LC_ALL=C
+  cpu_sample() {
+    awk '$1 == "cpu" {
+      total = 0; for (i = 2; i <= 9; i++) total += $i
+      printf "%.0f %.0f\n", total, $5 + $6
+      exit
+    }' /proc/stat
+  }
+  printf 'HARDWARE_STATUS_V1\n'
+  printf 'HOST\t%s\t%s\n' "$(uname -n)" "$(uname -sr)"
+  model=$(lscpu 2>/dev/null | awk '/^Model name:/ && !found++ { sub(/^[^:]*:[[:space:]]*/, ""); print }' || true)
+  printf 'CPU\t%s\t%s\t%s\n' "$model" "$(uname -m)" "$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  awk '/^MemTotal:/ { total=$2 } /^MemAvailable:/ { available=$2 }
+    END { if (total>0 && available!="" && available<=total) printf "MEMORY\t%s\t%s\n", total, available }' /proc/meminfo
+  if read -r total_before idle_before < <(cpu_sample); then
+    sleep 1
+    if read -r total_after idle_after < <(cpu_sample); then
+      awk -v total="$((total_after-total_before))" -v idle="$((idle_after-idle_before))" \
+        'BEGIN { if (total>0 && idle>=0 && idle<=total) printf "CPU_USAGE\t%.1f\n", 100*(total-idle)/total }'
+    fi
+  fi
+  disks=$(timeout 5s df -lkPT 2>/dev/null || true)
+  printf '%s\n' "$disks" | awk 'NR > 1 && $3 ~ /^[0-9]+$/ && $3 > 0 && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ {
+    mount=$0
+    for (i = 0; i < 6; i++) sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, "", mount)
+    if (mount != "/" && ($2 == "squashfs" || $2 == "iso9660" || ($1 !~ /^\/dev\// && $2 != "zfs"))) next
+    gsub(/[[:cntrl:]]/, " ", mount)
+    printf "DISK\t%s\t%s\t%s\t%s\t%s\n", $3, $4, $5, $1, mount
+  }'
+)
 lock_runtime(){
   mkdir -p "$runtime"
   exec 8>"$runtime/lock"
@@ -669,6 +700,7 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
   probe|probe-sftp|probe-transport) probe;;
   status) status;;
   task-status) task_status;;
+  hardware-status) hardware_status;;
   env-check) check_environment;;
   env-repair)
     exec 9>lock
