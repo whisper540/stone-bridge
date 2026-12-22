@@ -691,22 +691,11 @@ cloud_version(){
 }
 
 stage_cloudcli(){
-  local distro=$1 stage=$2 version=$3 codex_override=${4:-} testroot="$2/.startup-check" testport pid attempt
+  local distro=$1 stage=$2 version=$3 testroot="$2/.startup-check" testport pid attempt
   echo "使用 $distro/bin/node 安装 CloudCLI $version"
-  local npm_config_allow_scripts='@cloudcli-ai/cloudcli,bcrypt,better-sqlite3,node-pty'
-  export npm_config_allow_scripts
-  if [[ -n "$codex_override" ]]; then
-    [[ "$codex_override" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-    mkdir -p -- "$stage/lib" "$stage/bin"
-    printf '{"private":true,"dependencies":{"@cloudcli-ai/cloudcli":"%s"},"overrides":{"@openai/codex":"%s"}}\n' \
-      "$version" "$codex_override" > "$stage/lib/package.json"
-    node_npm "$distro" install --prefix "$stage/lib" --omit=dev --engine-strict --no-audit --no-fund
-    ln -s -- ../lib/node_modules/.bin/cloudcli "$stage/bin/cloudcli"
-    validate_shared_codex "$distro" "$stage" "$codex_override"
-    printf '%s\n' "$codex_override" > "$stage/.stone-bridge-codex-version"
-  else
+  # CloudCLI keeps the Codex CLI it ships with. Codex is upgraded separately afterwards.
+  npm_config_allow_scripts='@cloudcli-ai/cloudcli,bcrypt,better-sqlite3,node-pty' \
     node_npm "$distro" install -g --prefix "$stage" --engine-strict --no-audit --no-fund "@cloudcli-ai/cloudcli@$version"
-  fi
   test -f "$stage/$cloud_server"
   echo "CloudCLI $(cloud_version "$stage") · 验证启动"
   mkdir -p "$testroot/home"
@@ -811,15 +800,12 @@ prune_cloud_releases(){
 }
 
 runtime_job() (
-  local action=$1 tool=$2 requested=${3:-} stage distro='' cloud='' version arch choice install_root codex_override=''
+  local action=$1 tool=$2 requested=${3:-} stage distro='' cloud='' version arch choice install_root
   mkdir -p "$runtime/nodes" "$runtime/cloudcli" "$runtime/selections"
   stage=$(mktemp -d "$runtime/.work.XXXXXXXX")
   trap 'rm -rf -- "$stage"' EXIT
   if [[ -x "$selected_node/bin/node" ]]; then distro=$(readlink -f -- "$selected_node"); fi
   if [[ -f "$selected_cloud/$cloud_server" ]]; then cloud=$(readlink -f -- "$selected_cloud"); fi
-  if [[ -r "$selected_cloud/.stone-bridge-codex-version" ]]; then
-    read -r codex_override < "$selected_cloud/.stone-bridge-codex-version"
-  fi
   if running && [[ "$tool" == cloudcli || -n "$cloud" ]]; then
     echo '请先在管理页面停止 CloudCLI，再切换 Node.js 或更新软件' >&2
     return 1
@@ -867,7 +853,7 @@ print(next(entry["version"] for entry in versions if major != "26" or entry.get(
   fi
   if [[ -n "$version" ]]; then
     [[ "$version" == latest || "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'CloudCLI 版本不受支持'; return 1; }
-    stage_cloudcli "$distro" "$stage/cloudcli" "$version" "$codex_override"
+    stage_cloudcli "$distro" "$stage/cloudcli" "$version"
     cloud=$(mktemp -d "$runtime/cloudcli/install.XXXXXXXX")
     mv -T -- "$stage/cloudcli" "$cloud"
   fi
