@@ -57,7 +57,6 @@ function App() {
     [removal, setRemoval] = useState<Site>(),
     [typedName, setTypedName] = useState(""),
     [renameSite, setRenameSite] = useState<Site>(),
-    [aliasRefresh, setAliasRefresh] = useState<Site>(),
     [upgrade, upgradeSite] = useState<Site>();
   const [dragging, setDragging] = useState<string>();
   const [dropTarget, setDropTarget] = useState<{ id: string; before: boolean }>();
@@ -428,20 +427,9 @@ function App() {
                   setRenameSite(undefined);
                   void refresh();
                 }}
-                upgrade={() => {
-                  setAliasRefresh(renameSite);
+                manage={() => {
+                  go(renameSite.id);
                   setRenameSite(undefined);
-                }}
-              />
-            )}
-            {aliasRefresh && (
-              <Pair
-                existing={aliasRefresh}
-                name={aliasRefresh.label}
-                refreshManager
-                close={() => {
-                  setRenameSite(aliasRefresh);
-                  setAliasRefresh(undefined);
                 }}
               />
             )}
@@ -474,11 +462,11 @@ function App() {
 function RenameAlias({
   site,
   close,
-  upgrade,
+  manage,
 }: {
   site: Site;
   close: () => void;
-  upgrade: () => void;
+  manage: () => void;
 }) {
   const defaultName = site.alias || site.id;
   const [name, setName] = useState(site.custom_alias || "");
@@ -535,8 +523,8 @@ function RenameAlias({
               取消
             </button>
             {message.includes("版本较旧") && (
-              <button type="button" onClick={upgrade}>
-                更新管理脚本
+              <button type="button" onClick={manage}>
+                前往服务器环境
               </button>
             )}
             <button
@@ -902,7 +890,6 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
     [loading, busy] = useState(false);
   const [report, setReport] = useState(""),
     [refreshDialog, showRefresh] = useState(false);
-  const [refreshAsUser, setRefreshAsUser] = useState(false);
   const [passwordDialog, showPasswordDialog] = useState(false),
     [notice, setNotice] = useState("");
   const [webMessage, webNote] = useState(""),
@@ -916,7 +903,6 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const [checkedAt, setCheckedAt] = useState<number>();
   const [detecting, setDetecting] = useState(false);
   const [scanError, setScanError] = useState("");
-  const [managerNotice, setManagerNotice] = useState("");
   const [followTask, setFollowTask] = useState(false);
   const [codexUpgradeNote, setCodexUpgradeNote] = useState("");
   const [nodeVersionOpen, setNodeVersionOpen] = useState(false);
@@ -1076,11 +1062,35 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const todo = (Object.keys(catalog) as Tool[]).filter(
     (k) => selected.includes(k) && !installed(k),
   );
+  async function checkServerEnvironment(repair: boolean, managerUpdated = false) {
+    const prefix = managerUpdated ? "云端管理脚本已更新。\n" : "";
+    busy(true);
+    setReport(prefix + "正在检测服务器环境…");
+    try {
+      const result = await scan();
+      applyReport(result);
+      const capabilities = result.report.split(/^LOG\r?$/m)[0].split(/\r?\n/);
+      if (repair && !capabilities.includes("ENV_REPAIR_V2")) {
+        setReport(prefix + "云端管理脚本需要更新。请验证普通账号后继续。");
+        if (!managerUpdated) showRefresh(true);
+        return;
+      }
+      if (!capabilities.includes("ENV_V1")) {
+        setReport("云端脚本暂不支持终端检测，请使用「检测并修复服务器环境」更新。");
+        return;
+      }
+      const resultText = await request(repair ? "env-repair" : "env-check");
+      setReport(prefix + resultText);
+    } catch (e) {
+      setReport(prefix + "服务器环境检测或修复失败：" + String(e));
+    } finally {
+      busy(false);
+    }
+  }
   function requestCodexUpgrade() {
     setCodexUpgradeNote("");
     if (!codexNpmUpdateReady) {
-      setRefreshAsUser(true);
-      showRefresh(true);
+      void checkServerEnvironment(true);
     } else {
       void run("update", ["codex"]);
     }
@@ -1088,13 +1098,11 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   async function run(action: string, tools: (Tool | "codex")[] = [], argument?: string) {
     const codexUpgrade = action === "update" && tools[0] === "codex";
     if (action === "update" && tools.includes("cloudcli") && !cloudGlobalInstallReady) {
-      setRefreshAsUser(true);
-      showRefresh(true);
+      void checkServerEnvironment(true);
       return;
     }
     if (!runtimeReady && action !== "remove" && tools.some((tool) => tool === "node" || tool === "cloudcli")) {
-      setRefreshAsUser(true);
-      showRefresh(true);
+      void checkServerEnvironment(true);
       return;
     }
     if (
@@ -1148,10 +1156,6 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
         const v = await request(tools.length
           ? "job " + action + " " + tools.join(" ") + (argument ? " " + argument : "")
           : action);
-        if (action === "env-check" || action === "env-repair") {
-          setReport(v);
-          return;
-        }
         if (action === "claude-repair") setClaudeMessage(v);
       }
       if (action === "stop") webNote("已停止");
@@ -1206,10 +1210,6 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
         siteId={site.id}
         shared={shared}
         read={readHardware}
-        updateManager={() => {
-          setRefreshAsUser(true);
-          showRefresh(true);
-        }}
       />
       {!demo && (
         <section>
@@ -1275,70 +1275,30 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
           name={site.label}
           existing={site}
           refreshManager
-          refreshAsUser={refreshAsUser}
+          refreshAsUser
           close={(message) => {
             showRefresh(false);
-            setRefreshAsUser(false);
             if (message) {
-              setManagerNotice(message);
-              void detect();
+              void checkServerEnvironment(true, true);
+            } else {
+              setReport("已取消验证，云端脚本和 PATH 未改动。");
             }
           }}
         />
       )}
       {!demo && (
         <section>
-          <h2>终端环境</h2>
-          {text &&
-            /Windows/.test(navigator.userAgent) &&
-            !lines.includes("PROBE_TRANSPORT_V1") && (
-              <div className="warning">
-                更新管理脚本后，回连验证只检查 SSH 身份，不打开 Windows 命令或
-                SFTP 会话。
-                <button disabled={lock} onClick={() => showRefresh(true)}>
-                  更新管理脚本
-                </button>
-              </div>
-            )}
-          {text && !lines.includes("SOFTWARE_PATHS_V2") && (
-            <div className="warning">
-              旧脚本可能漏掉 Office Bridge
-              安装的软件。更新管理脚本即可重新扫描，再点「检测并修复环境」同步终端路径。
-              <button disabled={lock} onClick={() => showRefresh(true)}>
-                更新管理脚本
-              </button>
-            </div>
-          )}
-          {!text ? (
-            <p>正在读取服务器信息…</p>
-          ) : !lines.includes("ENV_V1") ? (
-            <>
-              <p>
-                此连接使用旧版云端脚本。更新后即可检测和修复，不需要重新配对。
-              </p>
-              <button disabled={lock} onClick={() => showRefresh(true)}>
-                更新管理脚本
-              </button>
-            </>
-          ) : (
-            <>
-              <p>
-                分别验证新 Bash 终端与非交互 SSH
-                命令。修复会备份并更新当前用户的 Bash
-                启动文件，无需重装软件。已打开的终端需重新登录。
-              </p>
-              <div className="actions">
-                <button disabled={lock} onClick={() => run("env-check")}>
-                  仅检测
-                </button>
-                <button disabled={lock} onClick={() => run("env-repair")}>
-                  检测并修复环境
-                </button>
-              </div>
-              {loading && <p>正在处理，请稍候…</p>}
-              {report && <pre>{report}</pre>}
-            </>
-          )}
+          <h2>服务器环境</h2>
+          <p>检查 Bash 和非交互 SSH 的命令路径。需要时会更新云端脚本，并备份后修复 PATH。</p>
+          <div className="actions">
+            <button disabled={loading || detecting || hasActiveTask} onClick={() => void checkServerEnvironment(false)}>
+              仅检测
+            </button>
+            <button disabled={loading || detecting || hasActiveTask} onClick={() => void checkServerEnvironment(true)}>
+              检测并修复服务器环境
+            </button>
+          </div>
+          {report && <pre role="status">{report}</pre>}
         </section>
       )}
       <section>
@@ -1349,12 +1309,9 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
         {(!runtimeReady || runtimeRepair) && text && (
           <p className="warning">
             {runtimeRepair
-              ? "此服务器缺少 libatomic.so.1。用普通账号更新管理脚本后，重试安装 Node.js。"
+              ? "此服务器缺少 libatomic.so.1。请先使用「检测并修复服务器环境」，然后重试安装 Node.js。"
               : "更新此服务器的管理脚本后，即可使用专用 Node.js 和版本选择。"}
-            <button disabled={lock} onClick={() => {
-              setRefreshAsUser(true);
-              showRefresh(true);
-            }}>用普通账号更新管理脚本</button>
+
           </p>
         )}
         {nodeVersionOpen && (
@@ -1388,14 +1345,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
           >
             检测安装信息
           </button>
-          {text && !cloudGlobalInstallReady && (
-            <button disabled={lock} onClick={() => {
-              setRefreshAsUser(true);
-              showRefresh(true);
-            }}>
-              用普通账号更新管理脚本
-            </button>
-          )}
+
           <small>
             {detecting
               ? "正在检测…"
@@ -1404,7 +1354,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                 : "暂无检测记录"}
           </small>
         </div>
-        {managerNotice && cloudGlobalInstallReady && <p role="status">{managerNotice}</p>}
+
         {scanError && (
           <p className="warning">
             检测失败 {scanError}
@@ -1416,9 +1366,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
           <div className="warning">
             更新云端管理脚本后，已建立的反向隧道可复用同一条 SSH
             会话，任务期间可单独读取日志。
-            <button disabled={lock} onClick={() => showRefresh(true)}>
-              更新管理脚本
-            </button>
+
           </div>
         )}
         {!demo && (
@@ -1454,11 +1402,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                             : "未安装 · TCP 3389"}
                 </p>
               </div>
-              {text && !desktopAvailable && (
-                <button disabled={lock} onClick={() => showRefresh(true)}>
-                  更新管理脚本
-                </button>
-              )}
+
               {desktopError && (
                 <button
                   disabled={lock || !!selected.length}
@@ -1538,14 +1482,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                           : "未安装"}
                 </p>
               </div>
-              {text && !chromeAvailable && (
-                <button disabled={lock} onClick={() => {
-                  setRefreshAsUser(true);
-                  showRefresh(true);
-                }}>
-                  用普通账号更新管理脚本
-                </button>
-              )}
+
               {chromeAvailable && chromeVersion && (
                 <button disabled={lock || browserRunning} onClick={() => showBrowser("update")}>
                   更新
@@ -1673,9 +1610,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                     <div className="warning">
                       Claude
                       使用了隔离的旧安装目录。请先更新云端管理脚本，再修复为当前用户的原生安装。
-                      <button disabled={lock} onClick={() => showRefresh(true)}>
-                        更新管理脚本
-                      </button>
+
                     </div>
                   )}
                   <div className="actions">
@@ -1704,9 +1639,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                     <div className="warning">
                       旧版管理脚本使用了 CloudCLI
                       不支持的启动参数。请先更新脚本，保留软件和回连配置。
-                      <button disabled={lock} onClick={() => showRefresh(true)}>
-                        更新管理脚本
-                      </button>
+
                     </div>
                   )}
                   <div className="actions">
@@ -1789,14 +1722,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                           ].join(" · ")}
                 </p>
               </div>
-              {text && !codexSharedReady && (
-                <button disabled={lock} onClick={() => {
-                  setRefreshAsUser(true);
-                  showRefresh(true);
-                }}>
-                  用普通账号更新管理脚本
-                </button>
-              )}
+
               {codexSharedReady && codexOrigin !== "independent" &&
                 (codexOrigin === "legacy" || codexTerminal !== "yes") && (
                 <button disabled={lock} onClick={() => void run("expose", ["codex"])}>

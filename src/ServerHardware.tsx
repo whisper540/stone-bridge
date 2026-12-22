@@ -59,12 +59,11 @@ function sampleHardware(siteId: string, read: ReadHardware, refresh: boolean, li
 }
 
 export function ServerHardware({
-  siteId, shared, read, updateManager,
+  siteId, shared, read,
 }: {
   siteId: string;
   shared: boolean;
   read: ReadHardware;
-  updateManager: () => void;
 }) {
   const [reading, setReading] = useState<Reading>();
   const [loading, setLoading] = useState(true);
@@ -115,8 +114,7 @@ export function ServerHardware({
       </p>
       {needsUpdate ? (
         <div className="warning">
-          <p>请更新管理脚本。若隧道在更新前已连接，请先重新建立隧道，再点击「刷新资源」。</p>
-          <button onClick={updateManager}>用普通账号更新管理脚本</button>
+          <p>请使用「检测并修复服务器环境」。如果原隧道仍在使用旧脚本，请重新建立隧道后刷新资源。</p>
         </div>
       ) : error && (
         <p className="warning" role="alert">

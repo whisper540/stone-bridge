@@ -104,7 +104,7 @@ check_environment(){
   # Compare the actual SSH command's inherited PATH with a fresh interactive Bash.
   # No version output or environment values from the user's session are logged.
   local tools=() tool path script
-  for tool in gh node npm claude cloudcli; do
+  for tool in gh node npm claude cloudcli codex; do
     path=$(type -P "$tool" || true)
     if [ -n "$path" ]; then tools+=("$tool" "$path")
     elif [ "$tool" = npm ] && command -v node >/dev/null; then echo "npm · 未找到，Node.js 安装可能不完整"
@@ -479,6 +479,7 @@ status(){
   if [[ -f "$selected_cloud/$cloud_server" ]]; then echo CLOUD_RUNTIME_ACTIVE; fi
   echo SOFTWARE_PATHS_V2
   echo ENV_V1
+  echo ENV_REPAIR_V2
   echo WEB_V2
   echo CLAUDE_V1
   echo RDP_V1
@@ -1042,7 +1043,17 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
   env-repair)
     exec 9>lock
     flock -n 9 || { echo '请等待软件任务完成' >&2; exit 1; }
-    configure_paths;;
+    report=$(check_environment)
+    if grep -Eq ' · (未找到|其他版本优先)$' <<< "$report"; then
+      change=$(configure_paths)
+      report=$(check_environment)
+      echo ENV_RESULT_V2
+      printf '%s\n' "$change" 'PATH 复检结果如下。'
+    else
+      echo ENV_RESULT_V2
+      echo '未发现需要自动修改的 PATH 项。'
+    fi
+    printf '%s\n' "$report";;
   claude-repair)
     exec 9>lock
     flock -n 9 || { echo '请等待软件任务完成' >&2; exit 1; }

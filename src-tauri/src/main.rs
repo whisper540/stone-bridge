@@ -1090,6 +1090,9 @@ impl Core {
                     return Ok(json!({"report":out,"checkedAt":checked_at}));
                 }
                 if a == "env-repair" {
+                    if let Some(report) = out.strip_prefix("ENV_RESULT_V2\n") {
+                        return Ok(json!(report));
+                    }
                     let report = self
                         .remote_on_link(&s, &mut l, "env-check")
                         .map_err(|e| format!("{out}，重新验证失败 {e}"))?;

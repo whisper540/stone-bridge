@@ -1,6 +1,6 @@
 [package]
 name="stone-bridge"
-version="0.1.28"
+version="0.1.29"
 edition="2021"
 [build-dependencies]
 tauri-build= { version = "2", features = [] }
