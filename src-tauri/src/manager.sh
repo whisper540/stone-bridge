@@ -473,6 +473,7 @@ status(){
   fi
   echo SOFTWARE_JOBS_V2
   echo NODE_RUNTIME_V1
+  echo CLOUDCLI_GLOBAL_INSTALL_V1
   echo NODE_LIBATOMIC_V1
   if [[ -x "$selected_node/bin/node" ]]; then echo NODE_RUNTIME_ACTIVE; fi
   if [[ -f "$selected_cloud/$cloud_server" ]]; then echo CLOUD_RUNTIME_ACTIVE; fi

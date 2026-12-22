@@ -19,7 +19,7 @@ jobs:
             runner: windows-2025
             artifact: windows-x64
           - name: macOS Apple silicon
-            runner: macos-26
+            runner: macos-15
             artifact: macos-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45

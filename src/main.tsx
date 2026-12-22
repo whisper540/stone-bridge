@@ -665,7 +665,7 @@ function Pair({
       }
       if (existing) {
         await call(refreshAsUser ? "refresh-user" : refreshManager ? "refresh" : "upgrade", input);
-        close();
+        close(refreshManager ? "云端管理脚本已更新。" : undefined);
         return;
       }
       const result = await call<{ missing?: boolean; warning?: string }>(
@@ -916,6 +916,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const [checkedAt, setCheckedAt] = useState<number>();
   const [detecting, setDetecting] = useState(false);
   const [scanError, setScanError] = useState("");
+  const [managerNotice, setManagerNotice] = useState("");
   const [followTask, setFollowTask] = useState(false);
   const [codexUpgradeNote, setCodexUpgradeNote] = useState("");
   const [nodeVersionOpen, setNodeVersionOpen] = useState(false);
@@ -1045,6 +1046,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
     lines.find((x) => x.startsWith("ITEM|" + k + "|"))?.split("|") || [];
   const softwareJobsReady = demo || lines.includes("SOFTWARE_JOBS_V2");
   const runtimeReady = demo || lines.includes("NODE_RUNTIME_V1");
+  const cloudGlobalInstallReady = demo || lines.includes("CLOUDCLI_GLOBAL_INSTALL_V1");
   const codexReady = lines.includes("CODEX_ENTRY_V1");
   const codexSharedReady = lines.includes("CODEX_SHARED_V1");
   const codexNpmUpdateReady = demo || lines.includes("CODEX_NPM_UPDATE_V1");
@@ -1085,6 +1087,11 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   }
   async function run(action: string, tools: (Tool | "codex")[] = [], argument?: string) {
     const codexUpgrade = action === "update" && tools[0] === "codex";
+    if (action === "update" && tools.includes("cloudcli") && !cloudGlobalInstallReady) {
+      setRefreshAsUser(true);
+      showRefresh(true);
+      return;
+    }
     if (!runtimeReady && action !== "remove" && tools.some((tool) => tool === "node" || tool === "cloudcli")) {
       setRefreshAsUser(true);
       showRefresh(true);
@@ -1269,10 +1276,13 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
           existing={site}
           refreshManager
           refreshAsUser={refreshAsUser}
-          close={() => {
+          close={(message) => {
             showRefresh(false);
             setRefreshAsUser(false);
-            void detect();
+            if (message) {
+              setManagerNotice(message);
+              void detect();
+            }
           }}
         />
       )}
@@ -1378,6 +1388,14 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
           >
             检测安装信息
           </button>
+          {text && !cloudGlobalInstallReady && (
+            <button disabled={lock} onClick={() => {
+              setRefreshAsUser(true);
+              showRefresh(true);
+            }}>
+              用普通账号更新管理脚本
+            </button>
+          )}
           <small>
             {detecting
               ? "正在检测…"
@@ -1386,6 +1404,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                 : "暂无检测记录"}
           </small>
         </div>
+        {managerNotice && cloudGlobalInstallReady && <p role="status">{managerNotice}</p>}
         {scanError && (
           <p className="warning">
             检测失败 {scanError}
