@@ -1,5 +1,6 @@
 use super::*;
 use std::io::ErrorKind;
+const CLOUDCLI_HEALTH_INTERVAL: Duration = Duration::from_secs(10);
 
 fn port_unavailable(port: u16) -> std::io::Result<bool> {
     match TcpListener::bind(("127.0.0.1", port)) {
@@ -59,21 +60,110 @@ fn forward_startup(stderr: impl Read + Send + 'static) -> mpsc::Receiver<Forward
     receive
 }
 
-impl Core {
-    pub fn open_cloudcli(&self, site: &mut Site, link: &mut Link) -> Res<Value> {
-        if let (Some(preferred), Some(process)) = (site.cloudcli_port, link.web.as_mut()) {
-            if process.0.try_wait()?.is_none()
-                && (preferred == link.web_port || port_unavailable(preferred)?)
-                && web_ready(link.web_port)
-                && process.0.try_wait()?.is_none()
-            {
-                return Ok(json!({"port": link.web_port, "preferredPort": preferred}));
+impl Link {
+    fn cloudcli_alive(&mut self) -> bool {
+        self.web.as_mut().is_some_and(|web| matches!(web.0.try_wait(), Ok(None)))
+    }
+
+    pub fn cloudcli_status(&mut self, preferred: Option<u16>) -> Value {
+        let connected = self.cloudcli_alive();
+        json!({
+            "state": if connected { "connected" } else if self.web_requested { "recovering" } else { "disconnected" },
+            "port": connected.then_some(self.web_port),
+            "preferredPort": preferred,
+            "message": self.web_error,
+        })
+    }
+
+    pub fn disconnect_cloudcli(&mut self) {
+        self.web_requested = false;
+        self.web = None;
+        self.web_port = 0;
+        self.web_retry = None;
+        self.web_health_check = None;
+        self.web_error = None;
+    }
+
+    pub fn cloudcli_check_due(&mut self, reverse_enabled: bool, now: Instant) -> bool {
+        if !self.web_requested {
+            return false;
+        }
+        if self.cloudcli_alive() {
+            return self.web_health_check.is_none_or(|due| now >= due);
+        }
+        self.web_retry.is_none_or(|due| now >= due)
+            && (!reverse_enabled || (self.verified && self.alive()))
+    }
+
+    pub fn resume_cloudcli_after_reverse(&mut self) {
+        if self.web_requested {
+            self.web_health_check = None;
+            if !self.cloudcli_alive() {
+                self.web_retry = None;
             }
         }
+    }
+}
+
+impl Core {
+    pub fn connect_cloudcli(&self, site: &mut Site, link: &mut Link) -> Res<Value> {
+        if !link.web_requested {
+            let key = self.dir(site).join("client");
+            if !key.exists() {
+                restore_key(&self.dir(site), &site.id)?;
+            }
+            let _temporary_key = (!link.alive()).then(|| TemporaryKey(key));
+            self.remote_on_link(site, link, "start")?;
+            link.web_requested = true;
+            link.web_error = None;
+            self.maintain_cloudcli(site, link);
+        }
+        Ok(link.cloudcli_status(site.cloudcli_port))
+    }
+
+    pub fn maintain_cloudcli(&self, site: &mut Site, link: &mut Link) {
+        let healthy = link.cloudcli_alive() && web_ready(link.web_port) && link.cloudcli_alive();
+        if healthy {
+            link.web_health_check = Some(Instant::now() + CLOUDCLI_HEALTH_INTERVAL);
+            return;
+        }
+        link.web = None;
+        link.web_health_check = None;
+        if site.enabled && (!link.verified || !link.alive()) {
+            link.web_retry = None;
+            link.web_error = None;
+            return;
+        }
+        let reopened = (|| -> Res<()> {
+            let key = self.dir(site).join("client");
+            if !key.exists() {
+                restore_key(&self.dir(site), &site.id)?;
+            }
+            let _temporary_key = (!link.alive()).then(|| TemporaryKey(key));
+            self.open_cloudcli(site, link)
+        })();
+        let now = Instant::now();
+        match reopened {
+            Ok(()) => {
+                link.web_error = None;
+                link.web_retry = None;
+                link.web_health_check = Some(now + CLOUDCLI_HEALTH_INTERVAL);
+            }
+            Err(error) => {
+                link.web_error = Some(format!(
+                    "{error} · {} 秒后重试",
+                    CONNECTION_RETRY_INTERVAL.as_secs()
+                ));
+                link.web_retry = Some(now + CONNECTION_RETRY_INTERVAL);
+            }
+        }
+    }
+
+    fn open_cloudcli(&self, site: &mut Site, link: &mut Link) -> Res<()> {
         link.web = None;
         for attempt in 0..4 {
             let preferred = if attempt == 0 {
-                site.cloudcli_port
+                (link.web_port != 0).then_some(link.web_port).or(site.cloudcli_port)
             } else {
                 None
             };
@@ -87,7 +177,7 @@ impl Core {
             }
             link.web = Some(process);
             link.web_port = port;
-            return Ok(json!({"port": port, "preferredPort": site.cloudcli_port}));
+            return Ok(());
         }
         Err("无法分配可用的本地 CloudCLI 端口，请稍后重试".into())
     }
@@ -131,6 +221,50 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_reverse_failure_keeps_cloudcli_request_until_manual_disconnect() {
+        let now = Instant::now();
+        let mut link = Link {
+            web_requested: true,
+            web_port: 59178,
+            ..Default::default()
+        };
+        link.stop();
+        assert_eq!(link.cloudcli_status(Some(59178))["state"], "recovering");
+        assert_eq!(link.web_port, 59178);
+        assert!(link.reverse_retry_due(true, now));
+        assert!(!link.cloudcli_check_due(true, now));
+        assert!(link.cloudcli_check_due(false, now));
+        link.disconnect_cloudcli();
+        assert_eq!(link.cloudcli_status(Some(59178))["state"], "disconnected");
+        assert!(!link.cloudcli_check_due(false, now));
+        assert_eq!(link.web_port, 0);
+    }
+
+    #[test]
+    fn dropped_connections_retry_immediately_then_wait_thirty_seconds_after_failure() {
+        let now = Instant::now();
+        let mut link = Link {
+            web_requested: true,
+            web_health_check: Some(now + CLOUDCLI_HEALTH_INTERVAL),
+            ..Default::default()
+        };
+        assert!(link.reverse_retry_due(true, now));
+        assert!(link.cloudcli_check_due(false, now));
+        let retry = now + CONNECTION_RETRY_INTERVAL;
+        assert_eq!(retry - now, Duration::from_secs(30));
+        link.retry = Some(retry);
+        link.web_retry = Some(retry);
+        assert!(!link.reverse_retry_due(true, retry - Duration::from_millis(1)));
+        assert!(!link.cloudcli_check_due(false, retry - Duration::from_millis(1)));
+        assert!(link.reverse_retry_due(true, retry));
+        assert!(!link.cloudcli_check_due(true, retry));
+        assert!(link.cloudcli_check_due(false, retry));
+        assert!(!link.reverse_retry_due(false, retry));
+        link.resume_cloudcli_after_reverse();
+        assert!(link.web_retry.is_none());
+    }
 
     #[test]
     fn occupied_preference_temporarily_uses_another_port() {

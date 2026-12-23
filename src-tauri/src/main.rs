@@ -32,6 +32,7 @@ mod updates;
 mod portable;
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 static EXITING: AtomicBool = AtomicBool::new(false);
+const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const PROBE_UPDATE_REQUIRED: &str =
     "等待更新管理脚本。请在管理页验证管理员身份，更新后将自动重连。";
 const HARDWARE_UPDATE_REQUIRED: &str = "HARDWARE_MANAGER_UPDATE_REQUIRED";
@@ -89,10 +90,14 @@ struct Link {
     daemon: Option<Process>,
     web: Option<Process>,
     web_port: u16,
+    web_requested: bool,
+    web_retry: Option<Instant>,
+    web_health_check: Option<Instant>,
+    web_error: Option<String>,
     message: String,
     retry: Option<Instant>,
     verified: bool,
-    awaiting_probe_update: bool,
+    connection_work_scheduled: bool,
 }
 impl Link {
     fn stop(&mut self) {
@@ -101,7 +106,6 @@ impl Link {
         self.daemon = None;
         self.verified = false;
         self.retry = None;
-        self.awaiting_probe_update = false;
     }
     fn alive(&mut self) -> bool {
         self.tunnel
@@ -111,6 +115,9 @@ impl Link {
                 .daemon
                 .as_mut()
                 .is_some_and(|p| matches!(p.0.try_wait(), Ok(None)))
+    }
+    fn reverse_retry_due(&mut self, enabled: bool, now: Instant) -> bool {
+        enabled && self.retry.is_none_or(|due| now >= due) && !self.alive()
     }
 }
 struct Core {
@@ -215,6 +222,35 @@ fn vault(id: &str) -> Res<keyring::Entry> {
         },
         id,
     )?)
+}
+fn panel_vault(id: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("stone-bridge-3x-ui", id)
+}
+fn read_cached_panel(id: &str) -> Res<Value> {
+    match panel_vault(id)?.get_password() {
+        Ok(info) => serde_json::from_str(&info).map_err(|_| "无法读取本机的连接信息缓存".into()),
+        Err(keyring::Error::NoEntry) => Ok(Value::Null),
+        Err(error) => Err(error.into()),
+    }
+}
+fn clear_cached_panel(id: &str) -> keyring::Result<()> {
+    match panel_vault(id)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+fn cache_panel_domain(id: &str, report: &str) {
+    let Some((_, log)) = report.split_once("\nLOG\n") else { return };
+    let Some(domain) = log.lines().rev().find_map(|line| {
+        let (domain, _) = line.strip_prefix("域名 HTTPS 已启用 · ")?.split_once(" · 面板端口 ")?;
+        valid_panel_domain(domain).then_some(domain)
+    }) else { return };
+    if let Ok(Value::Object(mut info)) = read_cached_panel(id) {
+        if info.get("domain").and_then(Value::as_str) != Some(domain) {
+            info.insert("domain".to_owned(), json!(domain));
+            let _ = panel_vault(id).and_then(|entry| entry.set_password(&Value::Object(info).to_string()));
+        }
+    }
 }
 fn pair(host: &Site) -> Res<(ssh2::Session, String, String)> {
     let addr = (host.host.as_str(), host.port)
@@ -441,8 +477,12 @@ impl Core {
             let (out, status) = finish_command(&mut ch)?;
             if mode == "system_package" && input.action == "xui-info" {
                 if status == 0 {
-                    if let Some(info) = out.lines().find_map(|line| line.strip_prefix("XUI_INFO ")) {
-                        return serde_json::from_str(info).map_err(|_| "无法解析 3x-ui 安装记录".into());
+                    if let Some(record) = out.lines().find_map(|line| line.strip_prefix("XUI_INFO ")) {
+                        let mut info: serde_json::Map<String, Value> = serde_json::from_str(record)
+                            .map_err(|_| "无法解析 3x-ui 安装记录")?;
+                        let saved = panel_vault(&s.id).and_then(|entry| entry.set_password(record)).is_ok();
+                        info.insert("cacheSaved".to_owned(), json!(saved));
+                        return Ok(Value::Object(info));
                     }
                 }
                 return Err("无法读取 3x-ui 安装记录。请检查管理员权限和面板安装状态。".into());
@@ -858,19 +898,23 @@ impl Core {
     fn reconnect(&self, s: &Site, l: &mut Link) {
         self.link(&s.id).verified.store(false, Ordering::Relaxed);
         if let Err(e) = self.connect(s, l) {
-            l.stop();
             let _ = self.clear(s, l);
-            if e.to_string() == PROBE_UPDATE_REQUIRED {
-                l.message = e.to_string();
-                l.awaiting_probe_update = true;
-            } else {
-                l.message = format!("{e} · 15 秒后重试");
-                l.retry = Some(Instant::now() + Duration::from_secs(15));
-            }
+            l.message = format!("{e} · {} 秒后重试", CONNECTION_RETRY_INTERVAL.as_secs());
+            l.retry = Some(Instant::now() + CONNECTION_RETRY_INTERVAL);
+        } else {
+            l.resume_cloudcli_after_reverse();
         }
         let link = self.link(&s.id);
         link.shared.store(l.verified && l.replies.is_some(), Ordering::Relaxed);
         link.verified.store(l.verified, Ordering::Relaxed);
+    }
+    fn maintain_connections(&self, s: &mut Site, state: &mut Link) {
+        if state.reverse_retry_due(s.enabled, Instant::now()) {
+            self.reconnect(s, state);
+        }
+        if state.cloudcli_check_due(s.enabled, Instant::now()) {
+            self.maintain_cloudcli(s, state);
+        }
     }
     fn clear(&self, s: &Site, l: &mut Link) -> Res<()> {
         l.stop();
@@ -884,6 +928,7 @@ impl Core {
         Ok(())
     }
     fn remove_local_site(&self, s: &Site, dir: &Path) -> Res<()> {
+        clear_cached_panel(&s.id)?;
         match vault(&s.id)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => {}
             Err(error) => return Err(error.into()),
@@ -936,6 +981,11 @@ impl Core {
             return Ok(Value::Null);
         }
         let link = self.link(&input.site.id);
+        if op == "cloudcli-forward-status" {
+            return Ok(link.try_lock().ok().map_or(Value::Null, |mut state| {
+                state.cloudcli_status(input.site.cloudcli_port)
+            }));
+        }
         let mut l = if op == "hardware-live" {
             let Ok(state) = link.try_lock() else { return Ok(Value::Null) };
             state
@@ -964,11 +1014,11 @@ impl Core {
             return Err("已撤销，请完成云端清理".into());
         }
         match op {
+            "xui-info-cache" => return read_cached_panel(&s.id),
             "upgrade" | "refresh" | "refresh-user" | "set_password" | "rdp_install"
             | "browser_package" | "system_package" => {
                 let result = self.prepare(Input { site: s, ..input }, op);
                 if result.is_ok() && matches!(op, "refresh" | "refresh-user") {
-                    l.awaiting_probe_update = false;
                     l.retry = None;
                 }
                 return result;
@@ -1012,12 +1062,12 @@ impl Core {
                 s.enabled = true;
                 self.save(&s)?;
                 l.retry = None;
-                l.awaiting_probe_update = false;
                 l.message = "正在建立反向隧道".into();
             }
             "stop" => {
                 s.enabled = false;
                 self.save(&s)?;
+                l.disconnect_cloudcli();
                 self.clear(&s, &mut l)?;
                 link.verified.store(false, Ordering::Relaxed);
             }
@@ -1037,7 +1087,7 @@ impl Core {
                 s.revoked = true;
                 s.public.clear();
                 self.save(&s)?;
-                l.web = None;
+                l.disconnect_cloudcli();
                 self.clear(&s, &mut l)?;
                 link.verified.store(false, Ordering::Relaxed);
                 link.shared.store(false, Ordering::Relaxed);
@@ -1071,6 +1121,11 @@ impl Core {
                 s.cloudcli_port = input.local_port;
                 self.save(&s)?;
                 return Ok(Value::Null);
+            }
+            "cloudcli-connect" => return self.connect_cloudcli(&mut s, &mut l),
+            "cloudcli-disconnect" => {
+                l.disconnect_cloudcli();
+                return Ok(l.cloudcli_status(s.cloudcli_port));
             }
             "manage" | "hardware-status" => {
                 let a = if op == "hardware-status" {
@@ -1114,6 +1169,9 @@ impl Core {
                 if a == "hardware-status" {
                     return Ok(json!(out));
                 }
+                if matches!(a, "status" | "task-status") {
+                    cache_panel_domain(&s.id, &out);
+                }
                 if a == "status" {
                     let report = out
                         .split("\nLOG\n")
@@ -1130,6 +1188,13 @@ impl Core {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
+                    if report.lines().any(|line| line == "SYSTEM_PACKAGES_V1")
+                        && !report.lines().any(|line| {
+                            line.starts_with("XUI_INSTALLED|") || line == "SYSTEM_RUNNING"
+                        })
+                    {
+                        let _ = clear_cached_panel(&s.id);
+                    }
                     let checked_at = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)?
                         .as_secs();
@@ -1149,10 +1214,9 @@ impl Core {
                     return Ok(json!(format!("{out}\n{report}")));
                 }
                 if a == "stop" {
-                    l.web = None
-                }
-                if matches!(a, "start" | "restart") {
-                    return self.open_cloudcli(&mut s, &mut l);
+                    l.web = None;
+                    l.web_retry = None;
+                    l.web_health_check = None;
                 }
                 return Ok(json!(out));
             }
@@ -1255,25 +1319,28 @@ fn main() {
                         .sites()
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|s| s.enabled && !s.revoked && validate(s).is_ok())
+                        .filter(|s| !s.revoked && validate(s).is_ok())
                     {
                         let link = c.link(&s.id);
                         if let Ok(mut l) = link.try_lock() {
-                            if !l.awaiting_probe_update && !l.alive() && l.retry.is_none_or(|t| Instant::now() >= t) {
-                                l.retry = Some(Instant::now() + Duration::from_secs(30));
+                            let now = Instant::now();
+                            if !l.connection_work_scheduled
+                                && (l.reverse_retry_due(s.enabled, now) || l.cloudcli_check_due(s.enabled, now))
+                            {
+                                l.connection_work_scheduled = true;
                                 let c = c.clone();
                                 thread::spawn(move || {
                                     let link = c.link(&s.id);
-                                    let mut l = link.lock().unwrap();
-                                    if !EXITING.load(Ordering::Relaxed)
-                                        && !updates::stopping_for_update() && !l.alive()
-                                        && c.sites()
-                                            .unwrap_or_default()
-                                            .iter()
-                                            .any(|v| v.id == s.id && v.enabled && !v.revoked)
+                                    let mut state = link.lock().unwrap();
+                                    if !EXITING.load(Ordering::Relaxed) && !updates::stopping_for_update()
                                     {
-                                        c.reconnect(&s, &mut l);
+                                        if let Some(mut current) = c.sites().unwrap_or_default()
+                                            .into_iter().find(|site| site.id == s.id && !site.revoked)
+                                        {
+                                            c.maintain_connections(&mut current, &mut state);
+                                        }
                                     }
+                                    state.connection_work_scheduled = false;
                                 });
                             }
                         };
@@ -1317,7 +1384,7 @@ fn stop_connections(app: &tauri::AppHandle) {
         if validate(&s).is_ok() {
             let link = c.link(&s.id);
             let mut state = link.lock().unwrap();
-            state.web = None;
+            state.disconnect_cloudcli();
             let _ = c.clear(&s, &mut state);
         }
     }

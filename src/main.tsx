@@ -557,7 +557,7 @@ type SystemAction = keyof typeof systemActions;
 type PanelInfo = Partial<Record<
   "username" | "password" | "port" | "webPath" | "database" | "url" | "apiToken" | "domain",
   string
->>;
+>> & { cacheSaved?: boolean };
 function validPanelDomain(domain: string) {
   const labels = domain.split(".");
   const suffix = labels.at(-1) || "";
@@ -597,6 +597,7 @@ function PanelConnection({ info, domain }: { info: PanelInfo; domain?: string })
       {domainUrl && <div>域名访问地址 <code className="break-all">{domainUrl}</code></div>}
       <PanelSecret label="API Token" value={info.apiToken} />
       <p>用户名、密码和 API Token 来自安装记录。若已在面板中修改，以面板当前设置为准。</p>
+      {info.cacheSaved === false && <p className="warning">本机凭据存储暂不可用，本次连接信息仅在当前页面保留。</p>}
     </div>
   );
 }
@@ -707,7 +708,8 @@ function Pair({
           onPanelInfo?.(await call<PanelInfo>("system_package", request));
           close();
         } else if (systemAction === "xui-domain") {
-          const info = await call<PanelInfo>("system_package", {
+          const cached = await call<PanelInfo | null>("xui-info-cache", { site: s }).catch(() => null);
+          const info = cached ?? await call<PanelInfo>("system_package", {
             ...input,
             action: "xui-info",
           });
@@ -1004,7 +1006,12 @@ const catalog = {
 };
 type Tool = keyof typeof catalog;
 type SoftwareReport = { report: string; checkedAt: number };
-type CloudCliForward = { port: number; preferredPort: number };
+type CloudCliForward = {
+  state: "disconnected" | "recovering" | "connected";
+  port: number | null;
+  preferredPort: number | null;
+  message?: string | null;
+};
 const readHardware = (id: string, liveOnly: boolean) =>
   call<string | null>(liveOnly ? "hardware-live" : "hardware-status", { site: { id } });
 function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () => void }) {
@@ -1015,8 +1022,12 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
     [refreshDialog, showRefresh] = useState(false);
   const [passwordDialog, showPasswordDialog] = useState(false),
     [notice, setNotice] = useState("");
-  const [webMessage, webNote] = useState(""),
-    [webUrl, setWebUrl] = useState("");
+  const [webMessage, webNote] = useState("");
+  const [forward, setForward] = useState<CloudCliForward>();
+  const [forwardBusy, setForwardBusy] = useState(false);
+  const webUrl = forward?.state === "connected" && forward.port
+    ? `http://127.0.0.1:${forward.port}/` : "";
+  const forwardRequested = !!forward && forward.state !== "disconnected";
   const [portEditor, setPortEditor] = useState<string>();
   const [claudeMessage, setClaudeMessage] = useState("");
   const [desktopDialog, showDesktop] = useState(false);
@@ -1024,6 +1035,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const [systemDialog, showSystem] = useState<SystemAction>();
   const [panelInfo, setPanelInfo] = useState<PanelInfo>();
   const [panelExpanded, setPanelExpanded] = useState(false);
+  const [panelCacheLoading, setPanelCacheLoading] = useState(false);
   const [checkedAt, setCheckedAt] = useState<number>();
   const [detecting, setDetecting] = useState(false);
   const [scanError, setScanError] = useState("");
@@ -1188,10 +1200,63 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
       setPanelInfo((current) => current && { ...current, domain: panelDomain });
     }
   }, [panelDomain]);
+  async function togglePanelInfo() {
+    if (panelExpanded || panelInfo) {
+      setPanelExpanded(!panelExpanded);
+      return;
+    }
+    setPanelCacheLoading(true);
+    try {
+      const info = await call<PanelInfo | null>("xui-info-cache", { site });
+      if (info) {
+        setPanelInfo(info);
+        setPanelExpanded(true);
+      } else {
+        showSystem("xui-info");
+      }
+    } catch {
+      showSystem("xui-info");
+    } finally {
+      setPanelCacheLoading(false);
+    }
+  }
   const desktopProgress = lines.find((x) => x.startsWith("RDP running "));
   const desktopError = lines.find((x) => x.startsWith("RDP failed "));
   const desktopAvailable = lines.includes("RDP_V1");
   const installed = (k: Tool) => !!info(k)[2] && info(k)[2] !== "missing";
+  const cloudInstalled = installed("cloudcli");
+  useEffect(() => {
+    if (!cloudInstalled || forwardBusy) return;
+    let cancelled = false;
+    let timer: number;
+    async function readForward() {
+      try {
+        const result = await call<CloudCliForward | null>("cloudcli-forward-status", { site });
+        if (!cancelled && result) setForward(result);
+      } catch {
+        // Keep the last known state until the local status can be read again.
+      } finally {
+        if (!cancelled) timer = window.setTimeout(readForward, 2000);
+      }
+    }
+    void readForward();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [site.id, site.cloudcli_port, cloudInstalled, forwardBusy]);
+  async function toggleCloudCli() {
+    setForwardBusy(true);
+    webNote("");
+    try {
+      const next = await call<CloudCliForward>(
+        forwardRequested ? "cloudcli-disconnect" : "cloudcli-connect", { site },
+      );
+      setForward(next);
+      if (!forwardRequested) await detect();
+    } catch (err) {
+      webNote(String(err));
+    } finally {
+      setForwardBusy(false);
+    }
+  }
   const managedNode = demo ? installed("node") : lines.includes("NODE_RUNTIME_ACTIVE");
   async function checkServerEnvironment(repair: boolean, managerUpdated = false) {
     const prefix = managerUpdated ? "云端管理脚本已更新。\n" : "";
@@ -1271,30 +1336,14 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
     error("");
     if (codexUpgrade) setCodexUpgradeNote("正在提交 Codex CLI 升级任务…");
     try {
-      if (["start", "restart", "stop"].includes(action)) {
-        webNote(
-          action === "stop" ? "正在停止…" : "正在启动并验证 SSH 网页转发…",
-        );
-        setWebUrl("");
+      if (action === "restart" || action === "stop") {
+        webNote(action === "stop" ? "正在停止服务器端 CloudCLI…" : "正在重启服务器端 CloudCLI…");
       }
-      if (!demo && (action === "start" || action === "restart")) {
-        const { port, preferredPort } = await call<CloudCliForward>("manage", { site, action });
-        const url = `http://127.0.0.1:${port}/`;
-        const fallback = port === preferredPort ? "" : `首选端口 ${preferredPort} 暂不可用，本次使用 ${port}。`;
-        setWebUrl(url);
-        try {
-          await openUrl(url);
-          webNote(fallback + "已请求浏览器打开网页。若未弹出，可复制本机地址。");
-        } catch {
-          webNote(fallback + "网页已就绪，请复制地址到浏览器打开。");
-        }
-      } else {
-        const v = await request(tools.length
-          ? "job " + action + " " + tools.join(" ") + (argument ? " " + argument : "")
-          : action);
-        if (action === "claude-repair") setClaudeMessage(v);
-      }
-      if (action === "stop") webNote("已停止");
+      const v = await request(tools.length
+        ? "job " + action + " " + tools.join(" ") + (argument ? " " + argument : "")
+        : action);
+      if (action === "claude-repair") setClaudeMessage(v);
+      if (action === "restart" || action === "stop") webNote("");
       if (codexUpgrade) setCodexUpgradeNote("已提交 Codex CLI 升级任务，进度见下方任务日志。");
       if (tools.length && !demo) setFollowTask(true);
       else await detect();
@@ -1752,17 +1801,22 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                     </div>
                   )}
                   <div className="actions">
-                    <b>{web ? "运行中" : "未启动"}</b>
+                    <b>服务器端 · {web || webUrl ? "运行中" : "未启动"}</b>
+                    <span role="status">
+                      本地 SSH 映射 · {forwardBusy ? "处理中…" : !forward ? "检测中…" :
+                        webUrl ? "已连接" : forwardRequested ? "正在恢复映射" : "未连接"}
+                    </span>
                     <button
-                      disabled={lock || (!demo && !lines.includes("WEB_V2"))}
-                      onClick={() => run("start")}
+                      disabled={forwardBusy || !forward ||
+                        (!forwardRequested && (lock || (!demo && !lines.includes("WEB_V2"))))}
+                      onClick={() => void toggleCloudCli()}
                     >
-                      打开 CloudCLI
+                      {forwardRequested ? "断开 CloudCLI" : "连接 CloudCLI"}
                     </button>
                     <button disabled={loading} onClick={() => setPortEditor(String(site.cloudcli_port ?? ""))}>
                       设置本地端口
                     </button>
-                    <small>{site.cloudcli_port ? `首选端口 ${site.cloudcli_port}` : "首次打开时自动分配端口"}</small>
+                    <small>{site.cloudcli_port ? `首选端口 ${site.cloudcli_port}` : "首次连接时自动分配端口"}</small>
                     {web && (
                       <>
                         <button
@@ -1771,10 +1825,10 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                           }
                           onClick={() => run("restart")}
                         >
-                          重启
+                          重启服务器端
                         </button>
                         <button disabled={lock} onClick={() => run("stop")}>
-                          停止
+                          停止服务器端
                         </button>
                       </>
                     )}
@@ -1789,13 +1843,17 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                       </label>
                       <button type="submit" disabled={loading}>保存端口</button>
                       <button type="button" disabled={loading} onClick={() => setPortEditor(undefined)}>取消</button>
-                      <small>留空则在下次打开时重新分配。</small>
+                      <small>留空则在下次手动连接时重新分配。</small>
                     </form>
                   )}
                   {webMessage && <p role="status">{webMessage}</p>}
+                  {forwardRequested && !webUrl && forward?.message && <p role="status">{forward.message}</p>}
                   {webUrl && (
                     <div className="code">
-                      <code>{webUrl}</code>
+                      <a className="underline" href={webUrl} onClick={(event) => {
+                        event.preventDefault();
+                        if (!demo) void openUrl(webUrl).catch((err) => webNote(String(err)));
+                      }}>{webUrl}</a>
                       <button
                         onClick={() =>
                           navigator.clipboard
@@ -1873,12 +1931,9 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                 <p>{!text ? "查询中…" : !systemAvailable ? "请先更新管理脚本" :
                   xui ? "已安装" + (xuiVersion ? " · " + xuiVersion : "") : "未安装"}</p>
               </div>
-              <button aria-expanded={panelExpanded} disabled={!xui || (!panelExpanded && lock)}
-                onClick={() => {
-                  if (panelExpanded) setPanelExpanded(false);
-                  else if (panelInfo) setPanelExpanded(true);
-                  else showSystem("xui-info");
-                }}>
+              <button aria-expanded={panelExpanded}
+                disabled={!xui || panelCacheLoading || (!panelExpanded && lock)}
+                onClick={() => void togglePanelInfo()}>
                 连接信息 {panelExpanded ? "▴" : "▾"}
               </button>
               <button disabled={!xui || lock || hasActiveTask} onClick={() => showSystem("xui-domain")}>

@@ -5,6 +5,7 @@ const states = ["C", "D"].map((label) => ({
   enabled: false,
   removed: false,
   web: false,
+  mappedPort: null as number | null,
   codexHidden: false,
   cloudcliPort: null as number | null,
   tools: new Set<string>(label === "C" ? ["gh"] : ["node"]),
@@ -40,7 +41,7 @@ export async function simulate(
         })),
     };
   if (op === "all") {
-    states.forEach((s) => (s.enabled = false));
+    states.forEach((s) => { s.enabled = false; s.mappedPort = null; });
     return;
   }
   const s = states.find((x) => x.id === input.site?.id);
@@ -74,7 +75,22 @@ export async function simulate(
   }
   if (op === "start" || op === "stop") {
     s.enabled = op === "start";
+    if (!s.enabled) s.mappedPort = null;
     return;
+  }
+  if (op === "cloudcli-connect" || op === "cloudcli-disconnect" || op === "cloudcli-forward-status") {
+    if (op === "cloudcli-connect") {
+      s.web = true;
+      s.cloudcliPort ??= 59178;
+      s.mappedPort ??= s.cloudcliPort;
+    } else if (op === "cloudcli-disconnect") {
+      s.mappedPort = null;
+    }
+    return {
+      state: !s.mappedPort ? "disconnected" : s.web ? "connected" : "recovering",
+      port: s.web ? s.mappedPort : null,
+      preferredPort: s.cloudcliPort,
+    };
   }
   if (op !== "manage") throw Error("未知操作");
   const [act, job, ...tools] = (input.action || "").replace(/^(job update codex) restart$/, "$1").split(" ");
@@ -108,7 +124,10 @@ export async function simulate(
         }
         if (job === "remove") {
           s.tools.delete(t);
-          if (t === "cloudcli") s.web = false;
+          if (t === "cloudcli") {
+            s.web = false;
+            s.mappedPort = null;
+          }
         } else if (job !== "expose") {
           s.tools.add(t);
         }
