@@ -546,6 +546,60 @@ const browserActions = {
   remove: "卸载 Chrome",
 };
 type BrowserAction = keyof typeof browserActions;
+const systemActions = {
+  "ubuntu-update": "更新软件（Ubuntu）",
+  "xui-install": "安装 3X-UI面板",
+  "xui-remove": "卸载 3X-UI面板",
+  "xui-info": "读取连接信息",
+  "xui-domain": "设置域名",
+};
+type SystemAction = keyof typeof systemActions;
+type PanelInfo = Partial<Record<
+  "username" | "password" | "port" | "webPath" | "database" | "url" | "apiToken" | "domain",
+  string
+>>;
+function validPanelDomain(domain: string) {
+  const labels = domain.split(".");
+  const suffix = labels.at(-1) || "";
+  return domain.length <= 253 && labels.length > 1 && suffix.length >= 2 &&
+    /[a-z]/.test(suffix) &&
+    labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+}
+function PanelSecret({ label, value }: { label: string; value?: string }) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="flex items-center gap-2">
+      <span>{label}</span>
+      <code className="break-all">{value ? visible ? value : "••••••••" : "无安装记录"}</code>
+      {value && (
+        <button type="button" aria-label={(visible ? "隐藏" : "显示") + label}
+          aria-pressed={visible} onClick={() => setVisible(!visible)}>
+          {visible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+        </button>
+      )}
+    </div>
+  );
+}
+function PanelConnection({ info, domain }: { info: PanelInfo; domain?: string }) {
+  const host = info.domain || domain;
+  const path = info.webPath ? "/" + info.webPath.replace(/^\/+/, "") : "/";
+  const domainUrl = host && validPanelDomain(host) && /^\d{1,5}$/.test(info.port || "")
+    ? `https://${host}:${info.port}${path}`
+    : undefined;
+  return (
+    <div className="mt-3 grid gap-2">
+      <div>用户名 <code>{info.username || "无安装记录"}</code></div>
+      <PanelSecret label="密码" value={info.password} />
+      <div>端口 <code>{info.port || "—"}</code></div>
+      <div>面板路径 <code>{info.webPath || "—"}</code></div>
+      <div>数据库 <code>{info.database || "—"}</code></div>
+      <div>原访问地址 <code className="break-all">{info.url || "—"}</code></div>
+      {domainUrl && <div>域名访问地址 <code className="break-all">{domainUrl}</code></div>}
+      <PanelSecret label="API Token" value={info.apiToken} />
+      <p>用户名、密码和 API Token 来自安装记录。若已在面板中修改，以面板当前设置为准。</p>
+    </div>
+  );
+}
 function PasswordField({
   label,
   autoComplete,
@@ -594,6 +648,8 @@ function Pair({
   refreshAsUser = false,
   desktop = false,
   browserAction,
+  systemAction,
+  onPanelInfo,
   changePassword = false,
 }: {
   name: string;
@@ -604,6 +660,8 @@ function Pair({
   refreshAsUser?: boolean;
   desktop?: boolean;
   browserAction?: BrowserAction;
+  systemAction?: SystemAction;
+  onPanelInfo?: (info: PanelInfo) => void;
 }) {
   const [s, set] = useState(existing || { ...blank, label: name }),
     [password, pwd] = useState(""),
@@ -613,6 +671,13 @@ function Pair({
   const [creating, setCreating] = useState(false),
     [userPassword, setUserPassword] = useState(""),
     [repeat, setRepeat] = useState("");
+  const [packageVersion, setPackageVersion] = useState("");
+  const [domainInput, setDomainInput] = useState("");
+  const packageDomain = domainInput.trim().toLowerCase().replace(/\.$/, "");
+  const invalidDomain = systemAction === "xui-domain" && !validPanelDomain(packageDomain);
+  const releaseVersion = packageVersion.trim().replace(/^v/, "");
+  const invalidVersion = systemAction === "xui-install" && !!packageVersion.trim() &&
+    (releaseVersion.length > 31 || !/^\d+\.\d+\.\d+$/.test(releaseVersion));
   const passwordForm = changePassword || creating;
   const mismatch = userPassword !== repeat;
   const invalid =
@@ -622,7 +687,7 @@ function Pair({
         (!userPassword.trim() ||
           new TextEncoder().encode(userPassword).length > 511)));
   async function next() {
-    if (invalid || loading) return;
+    if (invalid || invalidVersion || invalidDomain || loading) return;
     busy(true);
     error("");
     try {
@@ -631,6 +696,29 @@ function Pair({
         return;
       }
       const input = { site: s, password, identity };
+      if (systemAction) {
+        const request = {
+          ...input,
+          action: systemAction,
+          package_version: releaseVersion ? "v" + releaseVersion : "",
+          package_domain: packageDomain,
+        };
+        if (systemAction === "xui-info") {
+          onPanelInfo?.(await call<PanelInfo>("system_package", request));
+          close();
+        } else if (systemAction === "xui-domain") {
+          const info = await call<PanelInfo>("system_package", {
+            ...input,
+            action: "xui-info",
+          });
+          const message = await call<string>("system_package", request);
+          onPanelInfo?.(info);
+          close(message);
+        } else {
+          close(await call<string>("system_package", request));
+        }
+        return;
+      }
       if (browserAction) {
         close(
           await call<string>("browser_package", {
@@ -683,7 +771,7 @@ function Pair({
       <section>
         <h2>
           <Server />
-          {browserAction
+          {systemAction ? systemActions[systemAction] : browserAction
             ? browserActions[browserAction]
             : desktop
               ? "安装 Xfce 远程桌面"
@@ -698,7 +786,20 @@ function Pair({
                       : "添加 Ubuntu 服务器"}
         </h2>
         <p>
-          {browserAction ? (
+          {systemAction ? (
+            <>
+              {s.label} · 使用管理员 {s.admin} 执行。
+              {systemAction === "ubuntu-update"
+                ? "刷新软件源，更新已安装的软件包，并确保已安装 sudo 和 curl。服务可能短暂重启。"
+                : systemAction === "xui-remove"
+                  ? "将卸载面板、停止 Xray，并直接删除 SQLite 数据库和面板配置。"
+                  : systemAction === "xui-info"
+                    ? "验证后读取面板的安装记录。"
+                    : systemAction === "xui-domain"
+                      ? "使用 Let's Encrypt 申请并应用证书。域名需指向这台服务器，且公网 TCP 80 可访问。"
+                      : "使用 SQLite 和随机面板端口，为公网 IPv4 申请 HTTPS 证书（ACME TCP 80）。"}
+            </>
+          ) : browserAction ? (
             <>
               {s.label} · 使用管理员 {s.admin} 处理系统软件包。
               {browserAction === "remove"
@@ -837,18 +938,41 @@ function Pair({
             {s.pin}
           </div>
         )}
+        {systemAction === "xui-install" && (
+          <label>
+            3X-UI面板版本号（选填）
+            <input
+              value={packageVersion}
+              placeholder="留空安装最新版，例如 v3.3.0"
+              onChange={(event) => setPackageVersion(event.target.value)}
+              disabled={loading}
+            />
+          </label>
+        )}
+        {systemAction === "xui-domain" && (
+          <label>
+            域名
+            <input value={domainInput} placeholder="panel.example.com"
+              spellCheck={false} autoCapitalize="none" disabled={loading}
+              onChange={(event) => setDomainInput(event.target.value)} />
+          </label>
+        )}
+        {invalidDomain && domainInput.trim() && <p className="danger">请输入完整域名，例如 panel.example.com。</p>}
+        {invalidVersion && <p className="danger">请输入类似 v3.3.0 的版本号。</p>}
         {err && <p className="danger">{err}</p>}
         <div className="actions">
           <button disabled={loading} onClick={() => close()}>
             取消
           </button>
           <button
-            className={browserAction === "remove" ? "danger" : "primary"}
-            disabled={loading || !s.label || invalid}
+            className={browserAction === "remove" || systemAction === "xui-remove" ? "danger" : "primary"}
+            disabled={loading || !s.label || invalid || invalidVersion || invalidDomain}
             onClick={next}
           >
             {loading
               ? "处理中…"
+              : systemAction
+                ? "验证并" + systemActions[systemAction]
               : browserAction
                 ? "验证并" + browserActions[browserAction]
                 : desktop
@@ -885,7 +1009,6 @@ const readHardware = (id: string, liveOnly: boolean) =>
   call<string | null>(liveOnly ? "hardware-live" : "hardware-status", { site: { id } });
 function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () => void }) {
   const [text, update] = useState(""),
-    [selected, select] = useState<Tool[]>([]),
     [err, error] = useState(""),
     [loading, busy] = useState(false);
   const [report, setReport] = useState(""),
@@ -898,8 +1021,9 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const [claudeMessage, setClaudeMessage] = useState("");
   const [desktopDialog, showDesktop] = useState(false);
   const [browserDialog, showBrowser] = useState<BrowserAction>();
-  const [chromeSelected, chooseChrome] = useState(false);
-  const [desktopSelected, chooseDesktop] = useState(false);
+  const [systemDialog, showSystem] = useState<SystemAction>();
+  const [panelInfo, setPanelInfo] = useState<PanelInfo>();
+  const [panelExpanded, setPanelExpanded] = useState(false);
   const [checkedAt, setCheckedAt] = useState<number>();
   const [detecting, setDetecting] = useState(false);
   const [scanError, setScanError] = useState("");
@@ -975,12 +1099,14 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const lines = head.split(/\r?\n/),
     web = lines.includes("WEB_ON"),
     browserRunning = lines.includes("BROWSER_RUNNING") || lines.includes("FALKON_RUNNING"),
+    systemRunning = lines.includes("SYSTEM_RUNNING"),
     lock =
-      loading || detecting || followTask || lines.includes("BUSY") || browserRunning || !text;
+      loading || detecting || followTask || lines.includes("BUSY") || browserRunning || systemRunning || !text;
   const hasActiveTask =
     followTask ||
     lines.includes("BUSY") ||
     browserRunning ||
+    systemRunning ||
     lines.some((line) => line.startsWith("RDP running "));
   const canPollTasks = lines.includes("TASK_STATUS_V1");
   useEffect(() => {
@@ -988,7 +1114,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
     let cancelled = false;
     let timer: number;
     const activityLine =
-      /^(BUSY$|WEB_ON$|RDP(?: |_)|JOB_FAILED\||(?:BROWSER|FALKON)_RUNNING$|(?:BROWSER|FALKON)_LOG\|)/;
+      /^(BUSY$|WEB_ON$|RDP(?: |_)|JOB_FAILED\||(?:SYSTEM|BROWSER|FALKON)_RUNNING$|(?:BROWSER|FALKON)_LOG\|)/;
     async function pollTask() {
       try {
         if (canPollTasks) {
@@ -1005,7 +1131,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
               activity
             );
           });
-          if (/^(BUSY$|RDP running |(?:BROWSER|FALKON)_RUNNING$)/m.test(activity)) {
+          if (/^(BUSY$|RDP running |(?:SYSTEM|BROWSER|FALKON)_RUNNING$)/m.test(activity)) {
             setFollowTask(true);
             return;
           }
@@ -1046,22 +1172,27 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
   const chromeVersion = lines
     .find((line) => line.startsWith("CHROME_VERSION|"))
     ?.slice("CHROME_VERSION|".length);
-  const chromePending = chromeSelected && chromeAvailable && !chromeVersion;
+  const systemAvailable = lines.includes("SYSTEM_PACKAGES_V1");
+  const xui = lines.find((line) => line.startsWith("XUI_INSTALLED|"));
+  const xuiVersion = xui?.split("|")[1];
   const browserLog = lines
     .filter((line) => /^(?:BROWSER|FALKON)_LOG\|/.test(line))
     .map((line) => line.slice(line.indexOf("|") + 1))
     .join("\n");
   const taskLog = (browserRunning && browserLog.trim()) || log.trim() || browserLog.trim();
+  const panelDomain =
+    lines.find((line) => line.startsWith("XUI_DOMAIN|"))?.split("|")[1] ||
+    /^域名 HTTPS 已启用 · ([a-z0-9.-]+) · 面板端口 [0-9]+\r?$/m.exec(log)?.[1];
+  useEffect(() => {
+    if (panelDomain) {
+      setPanelInfo((current) => current && { ...current, domain: panelDomain });
+    }
+  }, [panelDomain]);
   const desktopProgress = lines.find((x) => x.startsWith("RDP running "));
   const desktopError = lines.find((x) => x.startsWith("RDP failed "));
   const desktopAvailable = lines.includes("RDP_V1");
-  const desktopPending =
-    desktopSelected && !desktopReady && !desktopProgress && desktopAvailable;
   const installed = (k: Tool) => !!info(k)[2] && info(k)[2] !== "missing";
   const managedNode = demo ? installed("node") : lines.includes("NODE_RUNTIME_ACTIVE");
-  const todo = (Object.keys(catalog) as Tool[]).filter(
-    (k) => selected.includes(k) && !installed(k),
-  );
   async function checkServerEnvironment(repair: boolean, managerUpdated = false) {
     const prefix = managerUpdated ? "云端管理脚本已更新。\n" : "";
     busy(true);
@@ -1070,9 +1201,14 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
       const result = await scan();
       applyReport(result);
       const capabilities = result.report.split(/^LOG\r?$/m)[0].split(/\r?\n/);
-      if (repair && !capabilities.includes("ENV_REPAIR_V2")) {
-        setReport(prefix + "云端管理脚本需要更新。请验证普通账号后继续。");
-        if (!managerUpdated) showRefresh(true);
+      if (repair && (!capabilities.includes("ENV_REPAIR_V2") ||
+        !capabilities.includes("XUI_PANEL_V1"))) {
+        if (managerUpdated) {
+          setReport("当前连接仍在使用旧版管理脚本，请重新建立反向隧道后再次检测。");
+        } else {
+          setReport("云端管理脚本需要更新。请验证普通账号后继续。");
+          showRefresh(true);
+        }
         return;
       }
       if (!capabilities.includes("ENV_V1")) {
@@ -1160,7 +1296,6 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
       }
       if (action === "stop") webNote("已停止");
       if (codexUpgrade) setCodexUpgradeNote("已提交 Codex CLI 升级任务，进度见下方任务日志。");
-      select([]);
       if (tools.length && !demo) setFollowTask(true);
       else await detect();
     } catch (e) {
@@ -1185,25 +1320,6 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
             {site.user}@{site.host} · 普通用户
           </p>
         </div>
-        <button
-          className="primary"
-          disabled={
-            lock ||
-            (!desktopPending &&
-              !chromePending &&
-              (!softwareJobsReady || !todo.length))
-          }
-          onClick={() =>
-            desktopPending
-              ? showDesktop(true)
-              : chromePending
-                ? showBrowser("install")
-                : run("install", todo)
-          }
-        >
-          安装所选 (
-          {todo.length + Number(desktopPending) + Number(chromePending)})
-        </button>
       </header>
       {err && <div className="warning">{err}</div>}
       <ServerHardware
@@ -1237,8 +1353,28 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
           close={(message) => {
             showBrowser(undefined);
             if (message) {
-              chooseChrome(false);
               setNotice(message);
+              setFollowTask(true);
+            }
+          }}
+        />
+      )}
+      {systemDialog && (
+        <Pair
+          existing={site}
+          name={site.label}
+          systemAction={systemDialog}
+          onPanelInfo={(info) => {
+            setPanelInfo(info);
+            setPanelExpanded(true);
+          }}
+          close={(message) => {
+            showSystem(undefined);
+            if (message) {
+              if (systemDialog === "xui-remove") {
+                setPanelExpanded(false);
+                setPanelInfo(undefined);
+              }
               setFollowTask(true);
             }
           }}
@@ -1252,7 +1388,6 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
           close={(message) => {
             showDesktop(false);
             if (message) {
-              chooseDesktop(false);
               setNotice(message);
               setFollowTask(true);
             }
@@ -1297,7 +1432,14 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
             <button disabled={loading || detecting || hasActiveTask} onClick={() => void checkServerEnvironment(true)}>
               检测并修复服务器环境
             </button>
+            <button
+              disabled={lock || hasActiveTask || !systemAvailable}
+              onClick={() => showSystem("ubuntu-update")}
+            >
+              更新软件（Ubuntu）
+            </button>
           </div>
+          {text && !systemAvailable && <p>请先检测并修复服务器环境，以启用系统更新和 3X-UI面板管理。</p>}
           {report && <pre role="status">{report}</pre>}
         </section>
       )}
@@ -1361,7 +1503,6 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
             {checkedAt ? " · 显示上次检测记录" : ""}
           </p>
         )}
-        <p>勾选后点击安装。已有安装会保留，账号登录需自行完成。</p>
         {text && !demo && !canPollTasks && (
           <div className="warning">
             更新云端管理脚本后，已建立的反向隧道可复用同一条 SSH
@@ -1372,21 +1513,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
         {!demo && (
           <article>
             <div className="flex items-center gap-3">
-              <input
-                type="checkbox"
-                aria-label="选择 Xfce 远程桌面"
-                checked={desktopReady || !!desktopPending}
-                disabled={
-                  lock ||
-                  !desktopAvailable ||
-                  desktopReady ||
-                  !!desktopProgress ||
-                  !!selected.length ||
-                  chromePending
-                }
-                onChange={(e) => chooseDesktop(e.target.checked)}
-              />
-              <div className="grow">
+              <div className="grow software-label" data-installed={desktopAvailable ? desktopReady : undefined}>
                 <strong>Ubuntu 22.04 桌面 · Xfce + xrdp</strong>
                 <p>
                   {!text
@@ -1403,12 +1530,12 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                 </p>
               </div>
 
-              {desktopError && (
+              {!desktopReady && (
                 <button
-                  disabled={lock || !!selected.length}
+                  disabled={lock || hasActiveTask || !desktopAvailable}
                   onClick={() => showDesktop(true)}
                 >
-                  重试安装
+                  安装
                 </button>
               )}
               {desktopReady && (
@@ -1435,7 +1562,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
               </p>
             ) : (
               <p>
-                系统软件需单独勾选并验证管理员身份。安装后使用 Windows
+                安装需要验证管理员身份。安装后使用 Windows
                 远程桌面登录。
               </p>
             )}
@@ -1455,20 +1582,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
         {!demo && (
           <article>
             <div className="flex items-center gap-3">
-              <input
-                type="checkbox"
-                aria-label="选择 Google Chrome"
-                checked={!!chromeVersion || chromePending}
-                disabled={
-                  lock ||
-                  !chromeAvailable || browserRunning ||
-                  !!chromeVersion ||
-                  desktopPending ||
-                  !!selected.length
-                }
-                onChange={(e) => chooseChrome(e.target.checked)}
-              />
-              <div className="grow">
+              <div className="grow software-label" data-installed={chromeAvailable ? !!chromeVersion : undefined}>
                 <strong>Google Chrome</strong>
                 <p>
                   {!text
@@ -1483,6 +1597,11 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                 </p>
               </div>
 
+              {!chromeVersion && (
+                <button disabled={lock || hasActiveTask || !chromeAvailable} onClick={() => showBrowser("install")}>
+                  安装
+                </button>
+              )}
               {chromeAvailable && chromeVersion && (
                 <button disabled={lock || browserRunning} onClick={() => showBrowser("update")}>
                   更新
@@ -1507,25 +1626,7 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
           return (
             <article key={k}>
               <div className="flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  checked={has || selected.includes(k)}
-                  disabled={
-                    has ||
-                    lock ||
-                    !softwareJobsReady ||
-                    desktopPending ||
-                    chromePending
-                  }
-                  onChange={(e) =>
-                    select(
-                      e.target.checked
-                        ? [...selected, k]
-                        : selected.filter((x) => x !== k),
-                    )
-                  }
-                />
-                <div className="grow">
+                <div className="grow software-label" data-installed={source ? has : undefined}>
                   <strong>{catalog[k]}</strong>
                   <p>
                     {!source
@@ -1548,7 +1649,15 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
                           : ""}
                   </p>
                 </div>
-                {failedAction && (
+                {!has && (
+                  <button
+                    disabled={lock || hasActiveTask || !source || !softwareJobsReady}
+                    onClick={() => void run("install", [k])}
+                  >
+                    安装
+                  </button>
+                )}
+                {failedAction && (has || failedAction !== "install") && (
                   <button
                     className="danger"
                     disabled={
@@ -1707,7 +1816,8 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
         {installed("node") && installed("cloudcli") && (
           <article>
             <div className="flex items-center gap-3">
-              <div className="grow">
+              <div className="grow software-label"
+                data-installed={codexReady && codexOrigin ? codexOrigin !== "none" : undefined}>
                 <strong>Codex CLI</strong>
                 <p>
                   {!codexReady
@@ -1753,6 +1863,44 @@ function Manage({ site, shared, back }: { site: Site; shared: boolean; back: () 
               <p>请用原安装方式升级此版本。</p>
             )}
             {codexUpgradeNote && <p role="status">{codexUpgradeNote}</p>}
+          </article>
+        )}
+        {!demo && (
+          <article>
+            <div className="flex items-center gap-3">
+              <div className="grow software-label" data-installed={systemAvailable ? !!xui : undefined}>
+                <strong>3X-UI面板</strong>
+                <p>{!text ? "查询中…" : !systemAvailable ? "请先更新管理脚本" :
+                  xui ? "已安装" + (xuiVersion ? " · " + xuiVersion : "") : "未安装"}</p>
+              </div>
+              <button aria-expanded={panelExpanded} disabled={!xui || (!panelExpanded && lock)}
+                onClick={() => {
+                  if (panelExpanded) setPanelExpanded(false);
+                  else if (panelInfo) setPanelExpanded(true);
+                  else showSystem("xui-info");
+                }}>
+                连接信息 {panelExpanded ? "▴" : "▾"}
+              </button>
+              <button disabled={!xui || lock || hasActiveTask} onClick={() => showSystem("xui-domain")}>
+                设置域名
+              </button>
+              <button
+                className={xui ? "danger" : undefined}
+                disabled={lock || hasActiveTask || !systemAvailable}
+                onClick={() => showSystem(xui ? "xui-remove" : "xui-install")}
+              >
+                {xui ? "卸载" : "安装"}
+              </button>
+            </div>
+            {xui && panelExpanded && panelInfo && (
+              <>
+                <PanelConnection info={panelInfo} domain={panelDomain} />
+                <button className="mt-3" disabled={lock || hasActiveTask}
+                  onClick={() => showSystem("xui-info")}>
+                  刷新连接信息
+                </button>
+              </>
+            )}
           </article>
         )}
       </section>

@@ -465,8 +465,20 @@ upgrade_codex() (
 
 status(){
   echo CHROME_V1
+  echo SYSTEM_PACKAGES_V1
+  echo XUI_PANEL_V1
   echo PROBE_TRANSPORT_V1
-  local chrome
+  local chrome xui_version
+  if [[ -x /usr/local/x-ui/x-ui || -e /usr/bin/x-ui ]] ||
+     [[ $(systemctl show -p LoadState --value x-ui.service 2>/dev/null) == loaded ]]; then
+    xui_version=$(timeout 5 /usr/local/x-ui/x-ui -v 2>/dev/null | head -1 | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+' || true)
+    printf 'XUI_INSTALLED|%s\n' "$xui_version"
+    local xui_domain=''
+    if [[ -r /var/lib/stone-bridge-system/xui-domain ]]; then
+      IFS= read -r xui_domain < /var/lib/stone-bridge-system/xui-domain || true
+      if [[ "$xui_domain" =~ ^[a-z0-9.-]+$ ]]; then printf 'XUI_DOMAIN|%s\n' "$xui_domain"; fi
+    fi
+  fi
   chrome=$(dpkg-query -W -f='${db:Status-Status}|${Version}' google-chrome-stable 2>/dev/null || true)
   if [[ "$chrome" == installed\|* && -x /usr/bin/google-chrome-stable ]]; then
     printf 'CHROME_VERSION|%s\n' "${chrome#*|}"
@@ -515,6 +527,7 @@ status(){
 }
 task_status(){
   rdp_status
+  if systemctl is-active --quiet stone-bridge-system 2>/dev/null; then echo SYSTEM_RUNNING; fi
   if systemctl is-active --quiet stone-bridge-browser 2>/dev/null ||
      systemctl is-active --quiet stone-bridge-falkon 2>/dev/null; then echo BROWSER_RUNNING; fi
   if running; then echo WEB_ON; fi
@@ -526,7 +539,7 @@ task_status(){
       /^FAILED / && action {failure[$2]=action}
       END {for (tool in failure) print "JOB_FAILED|" tool "|" failure[tool]}' task.log
   fi
-  latest_task_log task.log /var/lib/stone-bridge-browser/latest.log \
+  latest_task_log task.log /var/lib/stone-bridge-system/latest.log /var/lib/stone-bridge-browser/latest.log \
     /var/lib/stone-bridge-falkon/latest.log "/var/lib/stone-bridge-rdp/$(id -un).log"
 }
 

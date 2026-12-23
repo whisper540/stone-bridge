@@ -10,8 +10,8 @@ entry=$(getent -s files passwd "$user")
 account_home=$(cut -d: -f6 <<< "$entry")
 actual=$(runuser -u "$user" -- cut -d' ' -f1,2 "$account_home/.ssh/$2/$3/device.pub" </dev/null)
 [[ "$actual" == "$4" ]] || { echo '配对信息不匹配'; exit 1; }
-if systemctl is-active --quiet stone-bridge-falkon; then
-  echo '旧版 Falkon 任务仍在运行，请等待结束'
+if systemctl is-active --quiet stone-bridge-falkon stone-bridge-system; then
+  echo '另一个系统软件任务正在运行，请等待结束'
   exit 1
 fi
 

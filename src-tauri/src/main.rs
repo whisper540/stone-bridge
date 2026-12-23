@@ -60,6 +60,8 @@ struct Input {
     password: String,
     user_password: String,
     identity: String,
+    package_version: String,
+    package_domain: String,
     create: bool,
     action: String,
     custom_alias: String,
@@ -230,6 +232,32 @@ fn pair(host: &Site) -> Res<(ssh2::Session, String, String)> {
     let print = format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(key)));
     Ok((session, print, line))
 }
+fn valid_xui_version(version: &str) -> bool {
+    version.len() <= 32
+        && version.strip_prefix('v').is_some_and(|numbers| {
+            let parts = numbers.split('.');
+            parts.clone().count() == 3
+                && parts.into_iter().all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+}
+
+fn valid_panel_domain(domain: &str) -> bool {
+    domain.len() <= 253
+        && domain.rsplit_once('.').is_some_and(|(_, suffix)| {
+            suffix.len() >= 2 && suffix.bytes().any(|byte| byte.is_ascii_lowercase())
+        })
+        && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                })
+        })
+}
+
 fn shell(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -368,12 +396,20 @@ impl Core {
         } else {
             "sudo -n "
         };
-        let mut compressed_manager = GzEncoder::new(Vec::new(), Compression::default());
-        compressed_manager.write_all(include_str!("manager.sh").replace('\r', "").as_bytes())?;
-        let manager = STANDARD.encode(compressed_manager.finish()?);
-        if matches!(mode, "rdp_install" | "browser_package") {
+        if matches!(mode, "rdp_install" | "browser_package" | "system_package") {
             let (body, expected, task) = if mode == "rdp_install" {
                 (include_str!("rdp.sh"), "RDP_STARTED", "桌面安装")
+            } else if mode == "system_package" {
+                match input.action.as_str() {
+                    "ubuntu-update" | "xui-remove" | "xui-info"
+                        if input.package_version.is_empty() && input.package_domain.is_empty() => {}
+                    "xui-install" if input.package_domain.is_empty()
+                        && (input.package_version.is_empty() || valid_xui_version(&input.package_version)) => {}
+                    "xui-domain" if input.package_version.is_empty()
+                        && valid_panel_domain(&input.package_domain) => {}
+                    _ => return Err("系统软件操作、3x-ui 版本号或域名无效".into()),
+                }
+                (include_str!("system-packages.sh"), "SYSTEM_STARTED", "系统软件任务")
             } else {
                 if !matches!(input.action.as_str(), "install" | "update" | "remove") {
                     return Err("不支持的浏览器操作".into());
@@ -392,8 +428,10 @@ impl Core {
             let script = shell(&body.replace('\r', ""));
             let public = shell(&pubkey(&s.public)?);
             let action = shell(&input.action);
+            let version = shell(&input.package_version);
+            let domain = shell(&input.package_domain);
             ch.exec(&format!(
-                "{sudo}/bin/bash -c {script} bridge {} {brand} {key_id} {public} {action}",
+                "{sudo}/bin/bash -c {script} bridge {} {brand} {key_id} {public} {action} {version} {domain}",
                 s.user
             ))?;
             if !sudo.is_empty() && input.identity.is_empty() {
@@ -401,11 +439,22 @@ impl Core {
             }
             ch.send_eof()?;
             let (out, status) = finish_command(&mut ch)?;
+            if mode == "system_package" && input.action == "xui-info" {
+                if status == 0 {
+                    if let Some(info) = out.lines().find_map(|line| line.strip_prefix("XUI_INFO ")) {
+                        return serde_json::from_str(info).map_err(|_| "无法解析 3x-ui 安装记录".into());
+                    }
+                }
+                return Err("无法读取 3x-ui 安装记录。请检查管理员权限和面板安装状态。".into());
+            }
             if status != 0 || !out.lines().any(|line| line == expected) {
                 return Err(format!("未启动{task}。{out}").into());
             }
-            return Ok(json!(format!("已提交{task}，请查看软件目录中的进度。")));
+            return Ok(json!(format!("已提交{task}，请查看下方任务日志。")));
         }
+        let mut compressed_manager = GzEncoder::new(Vec::new(), Compression::default());
+        compressed_manager.write_all(include_str!("manager.sh").replace('\r', "").as_bytes())?;
+        let manager = STANDARD.encode(compressed_manager.finish()?);
         if matches!(mode, "upgrade" | "refresh" | "refresh-user") {
             if (mode == "upgrade" && !s.alias.is_empty()) || s.revoked {
                 return Err("该连接无需升级".into());
@@ -915,7 +964,8 @@ impl Core {
             return Err("已撤销，请完成云端清理".into());
         }
         match op {
-            "upgrade" | "refresh" | "refresh-user" | "set_password" | "rdp_install" | "browser_package" => {
+            "upgrade" | "refresh" | "refresh-user" | "set_password" | "rdp_install"
+            | "browser_package" | "system_package" => {
                 let result = self.prepare(Input { site: s, ..input }, op);
                 if result.is_ok() && matches!(op, "refresh" | "refresh-user") {
                     l.awaiting_probe_update = false;

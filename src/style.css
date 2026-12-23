@@ -69,6 +69,12 @@ h2 {
   font-size: 17px;
   font-weight: 650;
 }
+.software-label[data-installed="true"] > :is(strong, p:first-of-type) {
+  color: #175342;
+}
+.software-label[data-installed="false"] > :is(strong, p:first-of-type) {
+  color: #5f6966;
+}
 button {
   font-weight: 550;
   padding: 8px 14px;
