@@ -92,7 +92,6 @@ struct Link {
     web_port: u16,
     web_requested: bool,
     web_retry: Option<Instant>,
-    web_health_check: Option<Instant>,
     web_error: Option<String>,
     message: String,
     retry: Option<Instant>,
@@ -895,13 +894,29 @@ impl Core {
         };
         status
     }
+    fn connection_event(&self, s: &Site, event: &str) {
+        let path = self.dir(s).join("connections.log");
+        if path.metadata().is_ok_and(|m| m.len() >= 512 * 1024) {
+            let _ = fs::rename(&path, path.with_extension("log.old"));
+        }
+        if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let _ = writeln!(log, "{time} {event}");
+        }
+    }
     fn reconnect(&self, s: &Site, l: &mut Link) {
+        self.connection_event(s, if l.verified { "reverse lost; reconnecting" } else { "opening reverse" });
         self.link(&s.id).verified.store(false, Ordering::Relaxed);
         if let Err(e) = self.connect(s, l) {
             let _ = self.clear(s, l);
             l.message = format!("{e} · {} 秒后重试", CONNECTION_RETRY_INTERVAL.as_secs());
+            self.connection_event(s, "reverse failed; retry in 30s");
             l.retry = Some(Instant::now() + CONNECTION_RETRY_INTERVAL);
         } else {
+            self.connection_event(s, "reverse connected");
             l.resume_cloudcli_after_reverse();
         }
         let link = self.link(&s.id);
@@ -1065,6 +1080,7 @@ impl Core {
                 l.message = "正在建立反向隧道".into();
             }
             "stop" => {
+                self.connection_event(&s, "manual reverse disconnect");
                 s.enabled = false;
                 self.save(&s)?;
                 l.disconnect_cloudcli();
@@ -1124,6 +1140,7 @@ impl Core {
             }
             "cloudcli-connect" => return self.connect_cloudcli(&mut s, &mut l),
             "cloudcli-disconnect" => {
+                self.connection_event(&s, "manual mapping disconnect");
                 l.disconnect_cloudcli();
                 return Ok(l.cloudcli_status(s.cloudcli_port));
             }
@@ -1214,9 +1231,8 @@ impl Core {
                     return Ok(json!(format!("{out}\n{report}")));
                 }
                 if a == "stop" {
-                    l.web = None;
-                    l.web_retry = None;
-                    l.web_health_check = None;
+                    self.connection_event(&s, "service stopped; cancel mapping");
+                    l.disconnect_cloudcli();
                 }
                 return Ok(json!(out));
             }

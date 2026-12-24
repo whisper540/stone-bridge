@@ -1,6 +1,5 @@
 use super::*;
 use std::io::ErrorKind;
-const CLOUDCLI_HEALTH_INTERVAL: Duration = Duration::from_secs(10);
 
 fn port_unavailable(port: u16) -> std::io::Result<bool> {
     match TcpListener::bind(("127.0.0.1", port)) {
@@ -62,7 +61,7 @@ fn forward_startup(stderr: impl Read + Send + 'static) -> mpsc::Receiver<Forward
 
 impl Link {
     fn cloudcli_alive(&mut self) -> bool {
-        self.web.as_mut().is_some_and(|web| matches!(web.0.try_wait(), Ok(None)))
+        self.web.as_mut().is_some_and(|web| !matches!(web.0.try_wait(), Ok(Some(_))))
     }
 
     pub fn cloudcli_status(&mut self, preferred: Option<u16>) -> Value {
@@ -80,7 +79,6 @@ impl Link {
         self.web = None;
         self.web_port = 0;
         self.web_retry = None;
-        self.web_health_check = None;
         self.web_error = None;
     }
 
@@ -89,18 +87,15 @@ impl Link {
             return false;
         }
         if self.cloudcli_alive() {
-            return self.web_health_check.is_none_or(|due| now >= due);
+            return false;
         }
         self.web_retry.is_none_or(|due| now >= due)
             && (!reverse_enabled || (self.verified && self.alive()))
     }
 
     pub fn resume_cloudcli_after_reverse(&mut self) {
-        if self.web_requested {
-            self.web_health_check = None;
-            if !self.cloudcli_alive() {
-                self.web_retry = None;
-            }
+        if self.web_requested && !self.cloudcli_alive() {
+            self.web_retry = None;
         }
     }
 }
@@ -122,18 +117,19 @@ impl Core {
     }
 
     pub fn maintain_cloudcli(&self, site: &mut Site, link: &mut Link) {
-        let healthy = link.cloudcli_alive() && web_ready(link.web_port) && link.cloudcli_alive();
-        if healthy {
-            link.web_health_check = Some(Instant::now() + CLOUDCLI_HEALTH_INTERVAL);
+        // HTTP readiness is a startup check. A slow page must never kill a live SSH session.
+        if !link.web_requested || link.cloudcli_alive() {
             return;
         }
-        link.web = None;
-        link.web_health_check = None;
+        if let Some(mut web) = link.web.take() {
+            self.connection_event(site, &format!("mapping exited: {:?}", web.0.try_wait()));
+        }
         if site.enabled && (!link.verified || !link.alive()) {
             link.web_retry = None;
             link.web_error = None;
             return;
         }
+        self.connection_event(site, "opening mapping");
         let reopened = (|| -> Res<()> {
             let key = self.dir(site).join("client");
             if !key.exists() {
@@ -147,9 +143,10 @@ impl Core {
             Ok(()) => {
                 link.web_error = None;
                 link.web_retry = None;
-                link.web_health_check = Some(now + CLOUDCLI_HEALTH_INTERVAL);
+                self.connection_event(site, &format!("mapping connected port={}", link.web_port));
             }
             Err(error) => {
+                self.connection_event(site, "mapping failed; retry in 30s");
                 link.web_error = Some(format!(
                     "{error} · {} 秒后重试",
                     CONNECTION_RETRY_INTERVAL.as_secs()
@@ -160,7 +157,6 @@ impl Core {
     }
 
     fn open_cloudcli(&self, site: &mut Site, link: &mut Link) -> Res<()> {
-        link.web = None;
         for attempt in 0..4 {
             let preferred = if attempt == 0 {
                 (link.web_port != 0).then_some(link.web_port).or(site.cloudcli_port)
@@ -243,11 +239,31 @@ mod tests {
     }
 
     #[test]
+    fn live_mapping_never_schedules_http_rechecks() {
+        #[cfg(windows)]
+        let mut cmd = Command::new("more.com");
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("cat");
+        let child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let mut link = Link {
+            web_requested: true,
+            web: Some(Process(child)),
+            ..Default::default()
+        };
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert!(!link.cloudcli_check_due(false, later));
+        link.web.as_mut().unwrap().0.kill().unwrap();
+        link.web.as_mut().unwrap().0.wait().unwrap();
+        assert!(link.cloudcli_check_due(false, later));
+        link.disconnect_cloudcli();
+        assert!(!link.cloudcli_check_due(false, later));
+    }
+
+    #[test]
     fn dropped_connections_retry_immediately_then_wait_thirty_seconds_after_failure() {
         let now = Instant::now();
         let mut link = Link {
             web_requested: true,
-            web_health_check: Some(now + CLOUDCLI_HEALTH_INTERVAL),
             ..Default::default()
         };
         assert!(link.reverse_retry_due(true, now));
