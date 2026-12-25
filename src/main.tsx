@@ -511,7 +511,7 @@ function RenameAlias({
           </label>
           <p>
             英文字母、数字、短横线和下划线，最多 32
-            个字符。留空恢复默认。此前生成的命令仍可使用。
+            个字符。留空恢复默认。服务器会为新名称增加一个指向原配对的入口，原名称和此前生成的命令仍可使用。
           </p>
           {message && (
             <p className="warning" role="alert">
@@ -673,6 +673,9 @@ function Pair({
     [userPassword, setUserPassword] = useState(""),
     [repeat, setRepeat] = useState("");
   const [packageVersion, setPackageVersion] = useState("");
+  const [aliasInput, setAliasInput] = useState("");
+  const alias = aliasInput.trim().toLowerCase();
+  const invalidAlias = !existing && !!alias && !/^[a-z0-9_][a-z0-9_-]{0,31}$/.test(alias);
   const [domainInput, setDomainInput] = useState("");
   const packageDomain = domainInput.trim().toLowerCase().replace(/\.$/, "");
   const invalidDomain = systemAction === "xui-domain" && !validPanelDomain(packageDomain);
@@ -688,7 +691,7 @@ function Pair({
         (!userPassword.trim() ||
           new TextEncoder().encode(userPassword).length > 511)));
   async function next() {
-    if (invalid || invalidVersion || invalidDomain || loading) return;
+    if (invalid || invalidVersion || invalidDomain || invalidAlias || loading) return;
     busy(true);
     error("");
     try {
@@ -749,8 +752,8 @@ function Pair({
       const result = await call<{ missing?: boolean; warning?: string }>(
         "prepare",
         creating
-          ? { ...input, create: true, user_password: userPassword }
-          : input,
+          ? { ...input, custom_alias: alias, create: true, user_password: userPassword }
+          : { ...input, custom_alias: alias },
       );
       if (result.missing) {
         setCreating(true);
@@ -910,6 +913,24 @@ function Pair({
                 />
               </label>
             ))}
+          {!existing && !creating && (
+            <label className="col-span-2">
+              回连名称（选填）
+              <input
+                value={aliasInput}
+                placeholder="留空使用默认名称：主机名-序号"
+                autoComplete="off"
+                spellCheck={false}
+                autoCapitalize="none"
+                onChange={(e) => setAliasInput(e.target.value)}
+              />
+            </label>
+          )}
+          {invalidAlias && (
+            <p className="danger col-span-2">
+              回连名称仅支持英文字母、数字、短横线和下划线，最多 32 个字符，不能以短横线开头。
+            </p>
+          )}
           <PasswordField
             key={identity}
             label={(refreshAsUser
@@ -968,7 +989,7 @@ function Pair({
           </button>
           <button
             className={browserAction === "remove" || systemAction === "xui-remove" ? "danger" : "primary"}
-            disabled={loading || !s.label || invalid || invalidVersion || invalidDomain}
+            disabled={loading || !s.label || invalid || invalidVersion || invalidDomain || invalidAlias}
             onClick={next}
           >
             {loading

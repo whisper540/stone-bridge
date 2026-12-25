@@ -40,6 +40,27 @@ try {
     }
 
     if (!$Binary) {
+        $cargoRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+        $rustupRoot = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+        $candidates = @(
+            (Get-Command cargo.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+            (Join-Path $cargoRoot 'bin/cargo.exe')
+            (Join-Path $rustupRoot 'toolchains/stable-x86_64-pc-windows-msvc/bin/cargo.exe')
+        )
+        $selectedCargo = $null
+        foreach ($candidate in ($candidates | Select-Object -Unique)) {
+            if (!$candidate -or !(Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+            try {
+                & $candidate --version 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $selectedCargo = $candidate
+                    break
+                }
+            } catch { continue }
+        }
+        if (!$selectedCargo) { throw 'No working Cargo executable found. Check the Rust installation.' }
+        Write-Output "Using Cargo: $selectedCargo"
+        $env:Path = "$(Split-Path -Parent $selectedCargo);$env:Path"
         npm.cmd run package -- --no-bundle
         if ($LASTEXITCODE -ne 0) { throw 'Portable build failed' }
         $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'src-tauri/target' }

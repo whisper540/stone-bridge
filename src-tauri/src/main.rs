@@ -29,6 +29,10 @@ mod cloudcli;
 mod tray;
 mod updates;
 #[cfg(windows)]
+mod hidden;
+#[cfg(windows)]
+mod hostbridge;
+#[cfg(windows)]
 mod portable;
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 static EXITING: AtomicBool = AtomicBool::new(false);
@@ -72,11 +76,43 @@ struct Input {
 }
 struct Process(Child);
 struct TemporaryKey(PathBuf);
+struct TemporaryFolder(Option<PathBuf>);
+impl Drop for TemporaryFolder {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
 impl Drop for TemporaryKey {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
+impl Process {
+    fn running(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+}
+// On Windows sshd runs as SYSTEM in session 0 (the host bridge), so remote
+// commands never open a console on the user's desktop. Without administrator
+// approval it falls back to a per-user sshd on a hidden desktop.
+#[cfg(windows)]
+enum Daemon {
+    Hidden(hidden::HiddenProcess),
+    Bridge(String),
+}
+#[cfg(windows)]
+impl Daemon {
+    fn running(&mut self) -> bool {
+        match self {
+            Daemon::Hidden(process) => process.running(),
+            Daemon::Bridge(nonce) => hostbridge::running(nonce),
+        }
+    }
+}
+#[cfg(not(windows))]
+type Daemon = Process;
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -87,7 +123,7 @@ impl Drop for Process {
 struct Link {
     tunnel: Option<Process>,
     replies: Option<mpsc::Receiver<String>>,
-    daemon: Option<Process>,
+    daemon: Option<Daemon>,
     web: Option<Process>,
     web_port: u16,
     web_requested: bool,
@@ -107,13 +143,8 @@ impl Link {
         self.retry = None;
     }
     fn alive(&mut self) -> bool {
-        self.tunnel
-            .as_mut()
-            .is_some_and(|p| matches!(p.0.try_wait(), Ok(None)))
-            && self
-                .daemon
-                .as_mut()
-                .is_some_and(|p| matches!(p.0.try_wait(), Ok(None)))
+        self.tunnel.as_mut().is_some_and(|p| p.running())
+            && self.daemon.as_mut().is_some_and(|p| p.running())
     }
     fn reverse_retry_due(&mut self, enabled: bool, now: Instant) -> bool {
         enabled && self.retry.is_none_or(|due| now >= due) && !self.alive()
@@ -554,15 +585,28 @@ impl Core {
                 return Err(format!("检查普通用户失败 {output}").into());
             }
         }
+        // A name chosen when adding the server becomes the pairing folder
+        // itself, so the server keeps a single directory for it.
+        let wanted = input.custom_alias.trim().to_ascii_lowercase();
+        if !wanted.is_empty() && !checked(&wanted) {
+            return Err("回连名称最多 32 个字符，仅支持英文字母、数字、短横线和下划线，并且不能以短横线开头".into());
+        }
         s.id = format!("sb-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
         let dir = self.dir(&s);
         fs::create_dir(&dir)?;
+        // Remove the local folder again if pairing does not finish.
+        let mut unfinished = TemporaryFolder(Some(dir.clone()));
         let public = self.generate(&dir.join("client"))?;
         let private = fs::read_to_string(dir.join("client"))?;
         fs::remove_file(dir.join("client"))?;
         let host = self.generate(&dir.join("host"))?;
         let script = STANDARD.encode(include_str!("setup.sh").replace('\r', ""));
-        s.alias = self.reserve_name(&s.id)?;
+        s.alias = if wanted.is_empty() {
+            self.reserve_name(&s.id)?
+        } else {
+            wanted
+        };
+        s.custom_alias.clear();
         let mut ch = command_channel(&session)?;
         let args = format!(
             "{} {} {} {} {} {} {} \"$SSH_CONNECTION\" {}",
@@ -587,7 +631,6 @@ impl Core {
             return Err(format!("部署失败 {stdout}").into());
         }
         if stdout.lines().any(|x| x == "NEED_USER") {
-            fs::remove_dir_all(&dir)?;
             return Ok(json!({"missing":true}));
         }
         s.public = pubkey(
@@ -601,6 +644,7 @@ impl Core {
         s.enabled = false;
         s.revoked = false;
         self.save(&s)?;
+        unfinished.0 = None;
         if !input.user_password.is_empty() {
             if !stdout.lines().any(|line| line == "SB_CREATED") {
                 return Ok(
@@ -732,6 +776,19 @@ impl Core {
                 Err(e) => return Err(e),
             }
         }
+        #[cfg(windows)]
+        let (bridge, note) = match hostbridge::port(self.bridge_sites(s), &s.id) {
+            Ok(found) => (Some(found), String::new()),
+            Err(reason) => (None, format!(" · 未使用后台 SSH（{reason}），可能闪现命令行窗口")),
+        };
+        #[cfg(not(windows))]
+        let note = String::new();
+        #[cfg(windows)]
+        let local = match &bridge {
+            Some((port, _)) => *port,
+            None => free_port()?,
+        };
+        #[cfg(not(windows))]
         let local = free_port()?;
         let config = dir.join("sshd_config");
         let base = dir.to_string_lossy().replace('\\', "/");
@@ -748,15 +805,32 @@ impl Core {
             );
         }
         fs::write(&config, conf)?;
+        #[cfg(windows)]
+        let daemon = if let Some((_, nonce)) = bridge {
+            Daemon::Bridge(nonce)
+        } else {
+            run(command(self.tool("sshd")).arg("-t").arg("-f").arg(&config))?;
+            let log = fs::File::create(dir.join("sshd.log"))?;
+            Daemon::Hidden(hidden::HiddenProcess::spawn(
+                &self.tool("sshd"),
+                &["-D".as_ref(), "-e".as_ref(), "-f".as_ref(), config.as_os_str()],
+                log,
+            )?)
+        };
+        #[cfg(not(windows))]
         run(command(self.tool("sshd")).arg("-t").arg("-f").arg(&config))?;
-        l.daemon = Some(Process(
+        #[cfg(not(windows))]
+        let log = fs::File::create(dir.join("sshd.log"))?;
+        #[cfg(not(windows))]
+        let daemon = Process(
             command(self.tool("sshd"))
                 .args(["-D", "-e", "-f"])
                 .arg(config)
-                .stderr(fs::File::create(dir.join("sshd.log"))?)
+                .stderr(log)
                 .stdin(Stdio::null())
                 .spawn()?,
-        ));
+        );
+        l.daemon = Some(daemon);
         let mut tunnel = self.ssh(s)?;
         let shared = self
             .remote(s, "session-capability")
@@ -825,9 +899,31 @@ impl Core {
         if !l.alive() || result.rsplit('\\').next().unwrap_or("").to_lowercase() != self.user {
             return Err("回连账户验证失败".into());
         }
-        l.message = format!("已验证 · {result}");
+        l.message = format!("已验证 · {result}{note}");
         l.verified = true;
         Ok(())
+    }
+    // Every enabled server, so one administrator approval covers them all.
+    #[cfg(windows)]
+    fn bridge_sites(&self, current: &Site) -> Vec<hostbridge::SiteKey> {
+        let mut sites: Vec<Site> = self
+            .sites()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|site| site.enabled && !site.revoked && site.id != current.id)
+            .collect();
+        sites.insert(0, current.clone());
+        sites
+            .iter()
+            .filter(|site| validate(site).is_ok())
+            .filter_map(|site| {
+                Some(hostbridge::SiteKey {
+                    id: site.id.clone(),
+                    host_key: fs::read_to_string(self.dir(site).join("host")).ok()?,
+                    public_key: pubkey(&site.public).ok()?,
+                })
+            })
+            .collect()
     }
 }
 fn web_ready(port: u16) -> bool {
@@ -1076,6 +1172,9 @@ impl Core {
                 }
                 s.enabled = true;
                 self.save(&s)?;
+                // A manual start may ask for administrator approval again.
+                #[cfg(windows)]
+                hostbridge::retry();
                 l.retry = None;
                 l.message = "正在建立反向隧道".into();
             }
@@ -1262,7 +1361,7 @@ async fn office(
 mod privilege;
 fn main() {
     #[cfg(windows)]
-    if portable::run_helper() {
+    if portable::run_helper() || hostbridge::run_helper() {
         return;
     }
     tauri::Builder::default()
@@ -1404,6 +1503,8 @@ fn stop_connections(app: &tauri::AppHandle) {
             let _ = c.clear(&s, &mut state);
         }
     }
+    #[cfg(windows)]
+    hostbridge::stop();
 }
 #[cfg(test)]
 mod tests {

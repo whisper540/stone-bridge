@@ -7,6 +7,13 @@ tunnel=$5
 hostkey=$6
 create=$7
 case "$user" in root|''|-*|*[!a-z0-9_-]*) exit 2;; esac
+case "$id" in ''|-*|*[!a-z0-9_-]*) exit 2;; esac
+# Check the name before creating an account, so a taken name changes nothing.
+home=$(getent passwd "$user" | cut -d: -f6 || true)
+if [ -n "$home" ] && [ -e "$home/.ssh/stone-bridge/$id" ]; then
+  echo "回连名称 $id 已在服务器使用，未覆盖，请换一个名称" >&2
+  exit 1
+fi
 if ! getent passwd "$user" >/dev/null; then
   [ "$create" = yes ] || { echo NEED_USER; exit 0; }
   adduser --disabled-password --gecos '' "$user" >&2
@@ -26,7 +33,7 @@ umask 077
 cd "$HOME"
 dir="$HOME/.ssh/stone-bridge/$1"
 mkdir -p "$HOME/.ssh/stone-bridge"
-mkdir "$dir" || { echo '该主机别名已存在，未覆盖，请重新添加' >&2; exit 1; }
+mkdir "$dir" || { echo "回连名称 $1 已在服务器使用，未覆盖，请换一个名称" >&2; exit 1; }
 chmod 700 "$dir"
 cd "$dir"
 if [ ! -e device ]; then ssh-keygen -q -t ed25519 -N '' -f device; fi
