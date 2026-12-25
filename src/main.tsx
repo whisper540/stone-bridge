@@ -468,12 +468,12 @@ function RenameAlias({
   close: () => void;
   manage: () => void;
 }) {
-  const defaultName = site.alias || site.id;
-  const [name, setName] = useState(site.custom_alias || "");
+  const currentName = site.custom_alias || site.alias || site.id;
+  const [name, setName] = useState(currentName);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const normalized = name.trim().toLowerCase();
-  const valid = !normalized || /^[a-z0-9_][a-z0-9_-]{0,31}$/.test(normalized);
+  const valid = /^[a-z0-9_][a-z0-9_-]{0,31}$/.test(normalized);
 
   async function save(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -496,13 +496,13 @@ function RenameAlias({
         <h2>修改回连名称</h2>
         <form onSubmit={save}>
           <p>
-            {site.label} · 默认名称 <code>{defaultName}</code>
+            {site.label} · 当前名称 <code>{currentName}</code>
           </p>
           <label>
-            自定义名称
+            新名称
             <input
               value={name}
-              placeholder={defaultName}
+              placeholder={currentName}
               disabled={saving}
               onChange={(e) => setName(e.target.value)}
               autoComplete="off"
@@ -511,7 +511,7 @@ function RenameAlias({
           </label>
           <p>
             英文字母、数字、短横线和下划线，最多 32
-            个字符。留空恢复默认。服务器会为新名称增加一个指向原配对的入口，原名称和此前生成的命令仍可使用。
+            个字符。服务器上的配对目录会直接改名，只保留一个目录；旧名称的命令随即失效，请改用新命令。保存时回连会重新连接一次。
           </p>
           {message && (
             <p className="warning" role="alert">

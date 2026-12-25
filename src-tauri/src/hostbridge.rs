@@ -5,7 +5,8 @@
 //! elevated helper installs a SYSTEM scheduled task that runs one sshd per
 //! paired server in session 0, so no window reaches the user's desktop. The
 //! app refreshes a lease every two seconds; the task stops all sshd 30 seconds
-//! after the lease goes stale. Each start asks for administrator approval once.
+//! after the lease goes stale. Each start asks for administrator approval once,
+//! and the reverse tunnel waits for it: there is no per-user sshd fallback.
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -47,9 +48,11 @@ struct Active {
 #[derive(Default)]
 struct State {
     active: Option<Active>,
-    // Set when the user declines or the install fails, so reconnects in this
-    // run fall back without asking again.
+    // Set when the user declines or the install fails, so automatic retries
+    // do not prompt again until the user starts the tunnel by hand.
     declined: Option<String>,
+    // True while the UAC prompt and install run in the background.
+    installing: bool,
     heartbeat: bool,
 }
 
@@ -358,9 +361,10 @@ pub fn running(nonce: &str) -> bool {
             .is_some_and(|age| age < Duration::from_secs(10))
 }
 
-/// Returns the session-0 sshd port for `site` and its broker nonce, starting
-/// the bridge (one UAC prompt) when needed. Err carries the reason to fall
-/// back to the per-user sshd.
+/// Returns the session-0 sshd port for `site` and its broker nonce. When the
+/// bridge is not ready it starts the install (one UAC prompt) in the background
+/// and returns the reason at once, so the caller retries later instead of
+/// blocking while the prompt is open.
 pub fn port(sites: Vec<SiteKey>, site: &str) -> Result<(u16, String), String> {
     let mut guard = STATE.lock().unwrap();
     let state = guard.get_or_insert_with(State::default);
@@ -374,7 +378,11 @@ pub fn port(sites: Vec<SiteKey>, site: &str) -> Result<(u16, String), String> {
         }
     }
     if let Some(reason) = &state.declined {
-        return Err(reason.clone());
+        return Err(format!("{reason}。点“断开”后再点“建立反向隧道”可重新授权"));
+    }
+    const WAITING: &str = "等待管理员授权，请在 UAC 窗口中点“是”";
+    if state.installing {
+        return Err(WAITING.into());
     }
     ports.retain(|id, _| sites.iter().any(|s| &s.id == id));
     for s in &sites {
@@ -383,23 +391,25 @@ pub fn port(sites: Vec<SiteKey>, site: &str) -> Result<(u16, String), String> {
             ports.insert(s.id.clone(), port);
         }
     }
-    match install(&sites, &ports) {
-        Ok(nonce) => {
-            *LEASE.lock().unwrap() = Some(nonce.clone());
-            if !state.heartbeat {
-                state.heartbeat = true;
-                thread::spawn(heartbeat);
+    state.installing = true;
+    thread::spawn(move || {
+        let result = install(&sites, &ports);
+        let mut guard = STATE.lock().unwrap();
+        let state = guard.get_or_insert_with(State::default);
+        state.installing = false;
+        match result {
+            Ok(nonce) => {
+                *LEASE.lock().unwrap() = Some(nonce.clone());
+                if !state.heartbeat {
+                    state.heartbeat = true;
+                    thread::spawn(heartbeat);
+                }
+                state.active = Some(Active { nonce, ports });
             }
-            let port = ports.get(site).copied();
-            state.active = Some(Active { nonce: nonce.clone(), ports });
-            Ok((port.ok_or("服务器未加入本机 SSH")?, nonce))
+            Err(error) => state.declined = Some(error.to_string()),
         }
-        Err(error) => {
-            let reason = error.to_string();
-            state.declined = Some(reason.clone());
-            Err(reason)
-        }
-    }
+    });
+    Err(WAITING.into())
 }
 
 /// Lets the next connection ask for administrator approval again.

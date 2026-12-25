@@ -975,7 +975,7 @@ bridge_session(){
   echo SB_SESSION_V1
   while IFS= read -r action; do
     case "$action" in
-      probe|probe-sftp|probe-transport|status|task-status|hardware-status|env-check|env-repair|claude-repair|start|stop|restart|job\ *|rename-alias\ *) ;;
+      probe|probe-sftp|probe-transport|status|task-status|hardware-status|env-check|env-repair|claude-repair|start|stop|restart|job\ *|rename-alias\ *|rename-pairing\ *) ;;
       *) printf 'SB_RESULT 126 \n'; continue;;
     esac
     if [[ ${#action} -gt 160 ]]; then printf 'SB_RESULT 126 \n'; continue; fi
@@ -1043,8 +1043,78 @@ save_alias() (
   : > "$dir/custom-aliases/$name"
   printf 'ALIAS_SAVED %s\n' "$name"
 )
+# Renames this pairing's own folder, so the server keeps one directory per
+# pairing. Alias folders left by older versions are removed. The caller must
+# reconnect afterwards: this session still runs the manager from the old path.
+own_alias_folder() {
+  local folder="$HOME/.ssh/stone-bridge/$1"
+  [[ -f "$2/custom-aliases/$1" && -d "$folder" && ! -L "$folder" && ! -L "$folder/config" ]] &&
+    grep -Fxq "# stone-bridge custom $brand $id" "$folder/config" 2>/dev/null
+}
+remove_alias_folder() {
+  rm -f -- "$HOME/.ssh/stone-bridge/$1/config"
+  rmdir -- "$HOME/.ssh/stone-bridge/$1"
+}
+rename_pairing() (
+  local name=$1 root="$HOME/.ssh/stone-bridge" auth="$HOME/.ssh/authorized_keys" new record alias
+  local old_command new_command keys config hosts
+  [[ "$brand" == stone-bridge ]] || { echo '请先升级回连命令，再修改回连名称' >&2; exit 2; }
+  [[ "$name" =~ ^[a-z0-9_][a-z0-9_-]{0,31}$ ]] || { echo '无效回连名称' >&2; exit 2; }
+  [[ "$dir" == "$root/$id" ]] || { echo '配对目录与回连名称不一致，未修改' >&2; exit 1; }
+  exec 7>"$base/rename.lock"
+  flock -n 7 || { echo '正在修改回连名称，请稍后重试' >&2; exit 1; }
+  new="$root/$name"
+  if [[ "$name" != "$id" ]]; then
+    if [[ -e "$new" || -L "$new" ]]; then
+      own_alias_folder "$name" "$dir" || { echo "回连名称 $name 已在服务器使用，未覆盖，请换一个名称" >&2; exit 1; }
+      remove_alias_folder "$name"
+    fi
+    old_command="command=\"bash ~/.ssh/stone-bridge/$id/manager $id $port\""
+    new_command="command=\"bash ~/.ssh/stone-bridge/$name/manager $name $port\""
+    keys=$(mktemp "$HOME/.ssh/.authorized_keys.XXXXXX")
+    config=$(mktemp "$dir/.config.XXXXXX")
+    hosts=$(mktemp "$dir/.known_hosts.XXXXXX")
+    trap 'rm -f -- "$keys" "$config" "$hosts"' EXIT
+    # Exactly one key belongs to this pairing. Keys left for the new name point
+    # at a folder that does not exist, so they are dropped.
+    awk -v old="$old_command" -v new="$new_command" -v oc=" $brand-$id" -v nc=" $brand-$name" '
+      function ends(text, tail) { return length(text) >= length(tail) && substr(text, length(text) - length(tail) + 1) == tail }
+      ends($0, nc) { next }
+      ends($0, oc) && (at = index($0, old)) {
+        $0 = substr($0, 1, at - 1) new substr($0, at + length(old))
+        $0 = substr($0, 1, length($0) - length(oc)) nc
+        hits++
+      }
+      { print }
+      END { exit hits != 1 }' "$auth" > "$keys" || { echo '未找到此配对的授权，未修改' >&2; exit 1; }
+    sed -e "s/^Host $id\$/Host $name/" -e "s/^  HostKeyAlias $id\$/  HostKeyAlias $name/" \
+      -e "s#/stone-bridge/$id/#/stone-bridge/$name/#g" "$dir/config" > "$config"
+    sed "s/^$id /$name /" "$dir/known_hosts" > "$hosts"
+    grep -Fxq "Host $name" "$config" || { echo '回连配置格式异常，未修改' >&2; exit 1; }
+    chmod 600 "$keys" "$config" "$hosts"
+    mv -T -- "$dir" "$new"
+    if ! mv -fT -- "$keys" "$auth"; then
+      mv -T -- "$new" "$dir"
+      echo '无法更新授权，未修改' >&2
+      exit 1
+    fi
+    mv -fT -- "$new/${config##*/}" "$new/config"
+    mv -fT -- "$new/${hosts##*/}" "$new/known_hosts"
+  fi
+  for record in "$new/custom-aliases/"*; do
+    [[ -f "$record" ]] || continue
+    alias=${record##*/}
+    if [[ "$alias" =~ ^[a-z0-9_][a-z0-9_-]{0,31}$ ]] && own_alias_folder "$alias" "$new"; then
+      remove_alias_folder "$alias" || true
+    fi
+    rm -f -- "$record"
+  done
+  if [[ -d "$new/custom-aliases" ]]; then rmdir -- "$new/custom-aliases" || true; fi
+  printf 'PAIRING_RENAMED %s\n' "$name"
+)
 case "${SSH_ORIGINAL_COMMAND:-}" in
   session-capability) echo SB_SESSION_V1;;
+  rename-pairing\ *) rename_pairing "${SSH_ORIGINAL_COMMAND#rename-pairing }";;
   bridge-session) bridge_session;;
   rename-alias\ *) save_alias "${SSH_ORIGINAL_COMMAND#rename-alias }";;
   probe-method) echo PROBE_TRANSPORT_V1;;

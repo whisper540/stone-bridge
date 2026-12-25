@@ -29,8 +29,6 @@ mod cloudcli;
 mod tray;
 mod updates;
 #[cfg(windows)]
-mod hidden;
-#[cfg(windows)]
 mod hostbridge;
 #[cfg(windows)]
 mod portable;
@@ -95,20 +93,13 @@ impl Process {
     }
 }
 // On Windows sshd runs as SYSTEM in session 0 (the host bridge), so remote
-// commands never open a console on the user's desktop. Without administrator
-// approval it falls back to a per-user sshd on a hidden desktop.
+// commands never open a console window on the user's desktop.
 #[cfg(windows)]
-enum Daemon {
-    Hidden(hidden::HiddenProcess),
-    Bridge(String),
-}
+struct Daemon(String);
 #[cfg(windows)]
 impl Daemon {
     fn running(&mut self) -> bool {
-        match self {
-            Daemon::Hidden(process) => process.running(),
-            Daemon::Bridge(nonce) => hostbridge::running(nonce),
-        }
+        hostbridge::running(&self.0)
     }
 }
 #[cfg(not(windows))]
@@ -776,60 +767,43 @@ impl Core {
                 Err(e) => return Err(e),
             }
         }
+        // Windows needs one administrator approval per start. Until then the
+        // reverse tunnel is not opened and the regular retry asks again later.
         #[cfg(windows)]
-        let (bridge, note) = match hostbridge::port(self.bridge_sites(s), &s.id) {
-            Ok(found) => (Some(found), String::new()),
-            Err(reason) => (None, format!(" · 未使用后台 SSH（{reason}），可能闪现命令行窗口")),
-        };
-        #[cfg(not(windows))]
-        let note = String::new();
+        let (local, nonce) = hostbridge::port(self.bridge_sites(s), &s.id)
+            .map_err(|reason| format!("后台 SSH 未就绪：{reason}"))?;
         #[cfg(windows)]
-        let local = match &bridge {
-            Some((port, _)) => *port,
-            None => free_port()?,
-        };
+        let daemon = Daemon(nonce);
         #[cfg(not(windows))]
         let local = free_port()?;
-        let config = dir.join("sshd_config");
-        let base = dir.to_string_lossy().replace('\\', "/");
-        if base.contains(['\n', '\r', '"', '%']) {
-            return Err("本机目录包含不支持的字符".into());
-        }
-        fs::write(dir.join("allowed"), format!("{}\n", pubkey(&s.public)?))?;
-        let mut conf=format!("Port {local}\nListenAddress 127.0.0.1\nHostKey \"{base}/host\"\nAuthorizedKeysFile \"{base}/allowed\"\nPidFile \"{base}/pid\"\nAllowUsers {}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods publickey\nDisableForwarding yes\nPermitUserEnvironment no\nSubsystem sftp internal-sftp\n",self.user);
-        if cfg!(target_os = "macos") {
-            conf += &format!(
-                "SshdSessionPath \"{}\"\nSshdAuthPath \"{}\"\n",
-                self.tool("sshd-session").display(),
-                self.tool("sshd-auth").display()
-            );
-        }
-        fs::write(&config, conf)?;
-        #[cfg(windows)]
-        let daemon = if let Some((_, nonce)) = bridge {
-            Daemon::Bridge(nonce)
-        } else {
+        #[cfg(not(windows))]
+        let daemon = {
+            let config = dir.join("sshd_config");
+            let base = dir.to_string_lossy().replace('\\', "/");
+            if base.contains(['\n', '\r', '"', '%']) {
+                return Err("本机目录包含不支持的字符".into());
+            }
+            fs::write(dir.join("allowed"), format!("{}\n", pubkey(&s.public)?))?;
+            let mut conf=format!("Port {local}\nListenAddress 127.0.0.1\nHostKey \"{base}/host\"\nAuthorizedKeysFile \"{base}/allowed\"\nPidFile \"{base}/pid\"\nAllowUsers {}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods publickey\nDisableForwarding yes\nPermitUserEnvironment no\nSubsystem sftp internal-sftp\n",self.user);
+            if cfg!(target_os = "macos") {
+                conf += &format!(
+                    "SshdSessionPath \"{}\"\nSshdAuthPath \"{}\"\n",
+                    self.tool("sshd-session").display(),
+                    self.tool("sshd-auth").display()
+                );
+            }
+            fs::write(&config, conf)?;
             run(command(self.tool("sshd")).arg("-t").arg("-f").arg(&config))?;
             let log = fs::File::create(dir.join("sshd.log"))?;
-            Daemon::Hidden(hidden::HiddenProcess::spawn(
-                &self.tool("sshd"),
-                &["-D".as_ref(), "-e".as_ref(), "-f".as_ref(), config.as_os_str()],
-                log,
-            )?)
+            Process(
+                command(self.tool("sshd"))
+                    .args(["-D", "-e", "-f"])
+                    .arg(config)
+                    .stderr(log)
+                    .stdin(Stdio::null())
+                    .spawn()?,
+            )
         };
-        #[cfg(not(windows))]
-        run(command(self.tool("sshd")).arg("-t").arg("-f").arg(&config))?;
-        #[cfg(not(windows))]
-        let log = fs::File::create(dir.join("sshd.log"))?;
-        #[cfg(not(windows))]
-        let daemon = Process(
-            command(self.tool("sshd"))
-                .args(["-D", "-e", "-f"])
-                .arg(config)
-                .stderr(log)
-                .stdin(Stdio::null())
-                .spawn()?,
-        );
         l.daemon = Some(daemon);
         let mut tunnel = self.ssh(s)?;
         let shared = self
@@ -899,7 +873,7 @@ impl Core {
         if !l.alive() || result.rsplit('\\').next().unwrap_or("").to_lowercase() != self.user {
             return Err("回连账户验证失败".into());
         }
-        l.message = format!("已验证 · {result}{note}");
+        l.message = format!("已验证 · {result}");
         l.verified = true;
         Ok(())
     }
@@ -1136,12 +1110,12 @@ impl Core {
             }
             "rename-alias" => {
                 let name = input.custom_alias.trim().to_ascii_lowercase();
-                if !name.is_empty() && !checked(&name) {
+                if !checked(&name) {
                     return Err("名称最多 32 个字符，仅支持英文字母、数字、短横线和下划线，并且不能以短横线开头".into());
                 }
-                if name.is_empty() || name == s.alias {
-                    s.custom_alias.clear();
-                } else if name != s.custom_alias {
+                // The server renames the pairing folder itself and removes alias
+                // folders from older versions, so one directory remains.
+                if name != s.alias || !s.custom_alias.is_empty() {
                     let dir = self.dir(&s);
                     let key = dir.join("client");
                     if !key.exists() {
@@ -1149,19 +1123,25 @@ impl Core {
                     }
                     let _temporary_key = (!l.alive()).then(|| TemporaryKey(key));
                     let out = self
-                        .remote_on_link(&s, &mut l, &format!("rename-alias {name}"))
+                        .remote_on_link(&s, &mut l, &format!("rename-pairing {name}"))
                         .map_err(|e| {
                             if e.to_string().is_empty() || e.to_string() == "云端操作失败（126）"
                             {
-                                "云端管理脚本版本较旧，请先更新管理脚本，再保存自定义名称。".into()
+                                "云端管理脚本版本较旧，请先更新管理脚本，再修改回连名称。".into()
                             } else {
                                 e
                             }
                         })?;
-                    if out != format!("ALIAS_SAVED {name}") {
-                        return Err("云端未确认自定义名称".into());
+                    if out != format!("PAIRING_RENAMED {name}") {
+                        return Err("云端未确认回连名称".into());
                     }
-                    s.custom_alias = name;
+                    s.alias = name;
+                    s.custom_alias.clear();
+                    // The live session still runs the manager from the old folder.
+                    if l.alive() {
+                        l.stop();
+                        l.message = "回连名称已修改，正在重新连接".into();
+                    }
                 }
                 self.save(&s)?;
                 return Ok(json!(s.login_command()));
