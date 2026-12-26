@@ -757,6 +757,11 @@ impl Core {
     }
     fn connect(&self, s: &Site, l: &mut Link) -> Res<()> {
         l.stop();
+        // Windows needs one administrator approval per start. Until then the
+        // reverse tunnel is not opened. Checked first, so waiting costs nothing.
+        #[cfg(windows)]
+        let (local, nonce) = hostbridge::port(self.bridge_sites(s), &s.id)
+            .map_err(|reason| format!("后台 SSH 未就绪：{reason}"))?;
         let dir = self.dir(s);
         restore_key(&dir, &s.id)?;
         if cfg!(windows) {
@@ -767,11 +772,6 @@ impl Core {
                 Err(e) => return Err(e),
             }
         }
-        // Windows needs one administrator approval per start. Until then the
-        // reverse tunnel is not opened and the regular retry asks again later.
-        #[cfg(windows)]
-        let (local, nonce) = hostbridge::port(self.bridge_sites(s), &s.id)
-            .map_err(|reason| format!("后台 SSH 未就绪：{reason}"))?;
         #[cfg(windows)]
         let daemon = Daemon(nonce);
         #[cfg(not(windows))]
@@ -978,13 +978,27 @@ impl Core {
         }
     }
     fn reconnect(&self, s: &Site, l: &mut Link) {
-        self.connection_event(s, if l.verified { "reverse lost; reconnecting" } else { "opening reverse" });
+        // While the administrator approval or the host bridge install is still
+        // running, retry on every pass without logging, so the tunnel opens as
+        // soon as the bridge is ready instead of after the 30-second interval.
+        #[cfg(windows)]
+        let waiting = hostbridge::installing;
+        #[cfg(not(windows))]
+        let waiting = || false;
+        if !waiting() {
+            self.connection_event(s, if l.verified { "reverse lost; reconnecting" } else { "opening reverse" });
+        }
         self.link(&s.id).verified.store(false, Ordering::Relaxed);
         if let Err(e) = self.connect(s, l) {
             let _ = self.clear(s, l);
-            l.message = format!("{e} · {} 秒后重试", CONNECTION_RETRY_INTERVAL.as_secs());
-            self.connection_event(s, "reverse failed; retry in 30s");
-            l.retry = Some(Instant::now() + CONNECTION_RETRY_INTERVAL);
+            if waiting() {
+                l.message = e.to_string();
+                l.retry = None;
+            } else {
+                l.message = format!("{e} · {} 秒后重试", CONNECTION_RETRY_INTERVAL.as_secs());
+                self.connection_event(s, "reverse failed; retry in 30s");
+                l.retry = Some(Instant::now() + CONNECTION_RETRY_INTERVAL);
+            }
         } else {
             self.connection_event(s, "reverse connected");
             l.resume_cloudcli_after_reverse();

@@ -16,7 +16,10 @@ use std::{
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     thread,
     time::{Duration, SystemTime},
 };
@@ -57,6 +60,8 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+// Set once the user approves the UAC prompt, while the install still runs.
+static APPROVED: AtomicBool = AtomicBool::new(false);
 // The heartbeat reads this instead of STATE, which is held while UAC is open.
 static LEASE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -277,6 +282,7 @@ fn run_elevated(request: &Path) -> Res<bool> {
     if info.hProcess.is_null() {
         return Err("未能启动管理员授权".into());
     }
+    APPROVED.store(true, Ordering::Relaxed);
     let mut code = 1;
     // SAFETY: hProcess is ours because of SEE_MASK_NOCLOSEPROCESS.
     unsafe {
@@ -382,7 +388,11 @@ pub fn port(sites: Vec<SiteKey>, site: &str) -> Result<(u16, String), String> {
     }
     const WAITING: &str = "等待管理员授权，请在 UAC 窗口中点“是”";
     if state.installing {
-        return Err(WAITING.into());
+        return Err(if APPROVED.load(Ordering::Relaxed) {
+            "已授权，正在部署后台 SSH…".into()
+        } else {
+            WAITING.into()
+        });
     }
     ports.retain(|id, _| sites.iter().any(|s| &s.id == id));
     for s in &sites {
@@ -392,6 +402,7 @@ pub fn port(sites: Vec<SiteKey>, site: &str) -> Result<(u16, String), String> {
         }
     }
     state.installing = true;
+    APPROVED.store(false, Ordering::Relaxed);
     thread::spawn(move || {
         let result = install(&sites, &ports);
         let mut guard = STATE.lock().unwrap();
@@ -410,6 +421,11 @@ pub fn port(sites: Vec<SiteKey>, site: &str) -> Result<(u16, String), String> {
         }
     });
     Err(WAITING.into())
+}
+
+/// True while the UAC prompt or the install it started is still running.
+pub fn installing() -> bool {
+    STATE.lock().unwrap().as_ref().is_some_and(|state| state.installing)
 }
 
 /// Lets the next connection ask for administrator approval again.

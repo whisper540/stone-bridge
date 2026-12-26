@@ -47,10 +47,13 @@ $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($user
 Set-Acl -LiteralPath $root -AclObject $acl
 
 # Copy the bundled Win32-OpenSSH only after checking Microsoft's signature,
-# because these binaries will run as SYSTEM.
+# because these binaries will run as SYSTEM. Files already copied unchanged
+# into this admin-only folder were checked before and are kept.
 $bin=$root+'\bin'
 New-Item -ItemType Directory -Path $bin -Force | Out-Null
 foreach($file in Get-ChildItem -LiteralPath $r.Payload -File) {
+ $copied=$bin+'\'+$file.Name
+ if((Test-Path -LiteralPath $copied) -and (Get-FileHash -LiteralPath $copied).Hash -eq (Get-FileHash -LiteralPath $file.FullName).Hash){continue}
  if($file.Extension -in '.exe','.dll') {
   $signature=Get-AuthenticodeSignature -LiteralPath $file.FullName
   if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Microsoft (Corporation|3rd Party Application Component)(,|$)'){throw ('OpenSSH signature check failed: '+$file.Name)}
